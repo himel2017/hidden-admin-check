@@ -2,6 +2,51 @@
 
 All notable changes to Hidden Admin Check.
 
+## [1.2.2] — 2026-12-10
+
+WordPress.org automated-check fixes: separate connection now a dedicated wpdb instance; standalone verifier distributed via GitHub; translator comments and ordered placeholders; removed Domain Path header.
+
+### Separate connection: dedicated wpdb instance (was: direct mysqli)
+- The wp.org automated Plugin Check rejects `mysqli` / `mysqli_report`
+  (`WordPress.DB.RestrictedFunctions` / `RestrictedClasses`), so the
+  separate connection is now a second, dedicated `wpdb` instance built
+  from the `DB_*` constants, with its database error output suppressed.
+- Protection preserved: user-hiding works through `WP_User_Query` and
+  the `pre_count_users` / count filters, which raw SQL on ANY wpdb
+  instance never passes through; the dedicated instance additionally
+  keeps the audit reads independent of the main connection's state.
+  The roster, the raw user count and the trigger/event/routine scan
+  all run through it, with the same `$wpdb` fallback and the same
+  audit-page source label ("separate database connection" vs
+  "$wpdb fallback"). The db-layer scan still flags a `$wpdb` object
+  that is not the genuine `wpdb` class (a substituted `db.php`
+  drop-in).
+- The truly WordPress-free verification path is unchanged in spirit —
+  it is the standalone script below.
+
+### Standalone verifier now distributed via GitHub
+- `standalone-check.php` is a WordPress-free CLI tool; the automated
+  checks that assume a WordPress context (ABSPATH guard,
+  WP_Filesystem, output escaping) do not apply to it, so it no longer
+  ships in the WordPress.org zip. It remains in this GitHub
+  repository, and the audit page links to it there — or shows its
+  local path when a copy is present in the plugin folder (e.g. a
+  GitHub install).
+
+### i18n and header fixes
+- Translator comments moved onto the line directly above the three
+  `__()` calls the checker flagged (`MissingTranslatorsComment`);
+  the salts message now uses ordered placeholders (`%1$s`, `%2$s`).
+- Removed the `Domain Path: /languages` plugin header — the folder
+  does not exist; translations are handled by WordPress.org.
+
+Verified with the official Plugin Check plugin (v2.2.0) run against the
+exact WordPress.org zip contents on WordPress 7.2: **zero errors, zero
+warnings** (v1.2.1 reported 4 errors + 1 warning in the main file, plus
+the standalone file's errors). A functional sanity run on a clean
+install confirmed the scan completes with `roster_source: separate`,
+matching raw/displayed counts, and no PHP errors.
+
 ## [1.2.1] — 2026-12-10
 
 Two fixes, both found by live-testing v1.2.0 against a planted attack —

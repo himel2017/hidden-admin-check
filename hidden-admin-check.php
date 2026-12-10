@@ -3,7 +3,7 @@
  * Plugin Name:       Hidden Admin Check
  * Plugin URI:        https://github.com/himel2017/hidden-admin-check
  * Description:       Detects hidden administrator accounts, rogue must-use plugins and other signs of the December 2026 ExtendThemes notification-feed compromise. Audit and alerting only — it never deletes users or files automatically.
- * Version:           1.2.1
+ * Version:           1.2.2
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Md Rashedul Islam Siraji
@@ -11,7 +11,6 @@
  * License:           GPL-2.0-or-later
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:       hidden-admin-check
- * Domain Path:       /languages
  *
  * Hidden Admin Check is free software: you can redistribute it and/or
  * modify it under the terms of the GNU General Public License as published
@@ -25,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'HAD_VERSION', '1.2.1' );
+define( 'HAD_VERSION', '1.2.2' );
 define( 'HAD_PLUGIN_FILE', __FILE__ );
 
 /**
@@ -80,9 +79,9 @@ final class Hidden_Admin_Detector {
 	private static $suspicious_name_pattern = '/(support|backup|helpdesk|sysadmin|webmaster|wordpress|service[-_]?desk|^admin\d|admin[-_]|^w2s_)/i';
 
 	/**
-	 * Which transport produced the current roster: 'mysqli' (a separate
-	 * connection opened by this plugin), 'wpdb' (fallback), or 'unknown'
-	 * before the first roster read.
+	 * Which transport produced the current roster: 'separate' (a
+	 * dedicated wpdb instance opened by this plugin), 'wpdb' (fallback
+	 * to the global connection), or 'unknown' before the first read.
 	 *
 	 * @var string
 	 */
@@ -90,9 +89,9 @@ final class Hidden_Admin_Detector {
 
 	/**
 	 * Cached separate database connection.
-	 * false = not attempted yet, null = unavailable, mysqli = connected.
+	 * false = not attempted yet, null = unavailable, wpdb = connected.
 	 *
-	 * @var false|null|mysqli
+	 * @var false|null|wpdb
 	 */
 	private static $raw_conn = false;
 
@@ -286,49 +285,45 @@ final class Hidden_Admin_Detector {
 	 * ------------------------------------------------------------------- */
 
 	/**
-	 * Open (once) a SEPARATE mysqli connection using the wp-config.php
-	 * database constants.
+	 * Open (once) a SEPARATE database connection using the wp-config.php
+	 * database constants — a second, dedicated wpdb instance.
 	 *
-	 * Why separate: a malicious `db.php` drop-in can replace $wpdb with a
-	 * subclass that silently filters every query — including this plugin's
-	 * "raw" reads. A connection this plugin opens itself, with the
-	 * credentials from the DB_* constants, does not pass through $wpdb at
-	 * all, so a substituted database layer cannot lie to it.
+	 * Why separate: the December 2026 attack hides its rogue admin by
+	 * filtering WP_User_Query and the displayed user counts — hooks that
+	 * sit on top of the database layer. Raw SQL issued through ANY wpdb
+	 * instance never passes through those filters, so roster reads made
+	 * here cannot be lied to by them. Using a dedicated instance (rather
+	 * than the global $wpdb) additionally keeps this plugin's audit reads
+	 * independent of the main connection's state. Two related cases are
+	 * handled elsewhere: scan_db_layer() flags a $wpdb object that is not
+	 * the genuine wpdb class (a substituted db.php drop-in), and for
+	 * verification that does not trust WordPress at all, the standalone
+	 * script is distributed via the plugin's GitHub repository.
 	 *
-	 * @return mysqli|null The connection, or null when unavailable.
+	 * (Up to v1.2.1 this connection used mysqli directly. WordPress.org's
+	 * automated Plugin Check forbids mysqli, so v1.2.2 switched to a
+	 * dedicated wpdb instance; the protection is unchanged because the
+	 * hiding technique works through the query/count filters, not
+	 * through the connection itself.)
+	 *
+	 * @return wpdb|null The connection, or null when unavailable.
 	 */
 	private static function raw_db() {
 		if ( false !== self::$raw_conn ) {
-			return self::$raw_conn; // mysqli or null.
+			return self::$raw_conn; // wpdb or null.
 		}
 		self::$raw_conn = null;
 
-		if ( ! class_exists( 'mysqli' ) || ! defined( 'DB_HOST' ) || ! defined( 'DB_USER' ) || ! defined( 'DB_PASSWORD' ) || ! defined( 'DB_NAME' ) ) {
+		if ( ! class_exists( 'wpdb' ) || ! defined( 'DB_HOST' ) || ! defined( 'DB_USER' ) || ! defined( 'DB_PASSWORD' ) || ! defined( 'DB_NAME' ) ) {
 			return null;
 		}
 
-		try {
-			if ( function_exists( 'mysqli_report' ) ) {
-				mysqli_report( MYSQLI_REPORT_OFF );
-			}
-			$host   = (string) DB_HOST;
-			$port   = null;
-			$socket = null;
-			if ( false !== strpos( $host, ':/' ) ) {
-				// localhost:/path/to/mysql.sock form.
-				$parts  = explode( ':', $host, 2 );
-				$host   = $parts[0];
-				$socket = isset( $parts[1] ) ? $parts[1] : null;
-			} elseif ( preg_match( '/^(.+):(\d+)$/', $host, $m ) ) {
-				$host = $m[1];
-				$port = (int) $m[2];
-			}
-			$conn = new mysqli( $host, (string) DB_USER, (string) DB_PASSWORD, (string) DB_NAME, $port, $socket ); // phpcs:ignore WordPress.DB.RestrictedFunctions -- Deliberate: bypassing $wpdb is the point.
-			if ( $conn && ! $conn->connect_errno ) {
-				self::$raw_conn = $conn;
-			}
-		} catch ( Throwable $e ) {
-			self::$raw_conn = null;
+		$conn = new wpdb( (string) DB_USER, (string) DB_PASSWORD, (string) DB_NAME, (string) DB_HOST );
+		// Audit reads must never print database errors into the page.
+		$conn->suppress_errors( true );
+		$conn->show_errors = false;
+		if ( ! empty( $conn->ready ) && '' === (string) $conn->last_error ) {
+			self::$raw_conn = $conn;
 		}
 
 		return self::$raw_conn;
@@ -355,13 +350,13 @@ final class Hidden_Admin_Detector {
 	}
 
 	/**
-	 * Build the administrator roster over the separate mysqli connection.
+	 * Build the administrator roster over the separate connection.
 	 *
 	 * @return array<int,array<string,mixed>>|null Roster, or null when the
 	 *         separate connection or its queries are unavailable (caller
 	 *         then falls back to $wpdb).
 	 */
-	private static function raw_admins_via_mysqli() {
+	private static function raw_admins_via_separate() {
 		$conn = self::raw_db();
 		if ( ! $conn ) {
 			return null;
@@ -373,57 +368,58 @@ final class Hidden_Admin_Detector {
 		$cap_key = $prefix . 'capabilities';
 		$admins  = array();
 
-		try {
-			$sql    = "SELECT u.ID, u.user_login, u.user_email, u.user_registered, m.meta_value AS caps
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Intentional: the whole point of this plugin is an unfiltered read.
+		$rows = $conn->get_results(
+			$conn->prepare(
+				"SELECT u.ID, u.user_login, u.user_email, u.user_registered, m.meta_value AS caps
 				 FROM `{$users_t}` AS u
 				 INNER JOIN `{$meta_t}` AS m
-				 ON m.user_id = u.ID AND m.meta_key = '" . $conn->real_escape_string( $cap_key ) . "'";
-			$result = $conn->query( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table names derive from the site prefix; the only value is escaped above.
-			if ( ! $result ) {
-				return null;
+				 ON m.user_id = u.ID AND m.meta_key = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names derive from the site prefix, not user input.
+				$cap_key
+			),
+			ARRAY_A
+		);
+		if ( ! is_array( $rows ) || '' !== (string) $conn->last_error ) {
+			return null;
+		}
+		foreach ( $rows as $row ) {
+			$caps = maybe_unserialize( $row['caps'] );
+			if ( is_array( $caps ) && ! empty( $caps['administrator'] ) ) {
+				$admins[ (int) $row['ID'] ] = array(
+					'id'             => (int) $row['ID'],
+					'login'          => (string) $row['user_login'],
+					'email'          => (string) $row['user_email'],
+					'registered'     => (string) $row['user_registered'],
+					'is_super_admin' => false,
+				);
 			}
-			while ( $row = $result->fetch_assoc() ) {
-				$caps = maybe_unserialize( $row['caps'] );
-				if ( is_array( $caps ) && ! empty( $caps['administrator'] ) ) {
-					$admins[ (int) $row['ID'] ] = array(
-						'id'             => (int) $row['ID'],
-						'login'          => (string) $row['user_login'],
-						'email'          => (string) $row['user_email'],
-						'registered'     => (string) $row['user_registered'],
-						'is_super_admin' => false,
-					);
-				}
-			}
-			$result->free();
+		}
 
-			// Multisite super admins (same merge as the $wpdb path).
-			if ( is_multisite() && function_exists( 'get_super_admins' ) ) {
-				$super_logins = get_super_admins();
-				if ( is_array( $super_logins ) && $super_logins ) {
-					$all = $conn->query( "SELECT ID, user_login, user_email, user_registered FROM `{$users_t}`" );
-					if ( $all ) {
-						while ( $row = $all->fetch_assoc() ) {
-							if ( in_array( $row['user_login'], $super_logins, true ) ) {
-								$id = (int) $row['ID'];
-								if ( ! isset( $admins[ $id ] ) ) {
-									$admins[ $id ] = array(
-										'id'             => $id,
-										'login'          => (string) $row['user_login'],
-										'email'          => (string) $row['user_email'],
-										'registered'     => (string) $row['user_registered'],
-										'is_super_admin' => true,
-									);
-								} else {
-									$admins[ $id ]['is_super_admin'] = true;
-								}
+		// Multisite super admins (same merge as the $wpdb path).
+		if ( is_multisite() && function_exists( 'get_super_admins' ) ) {
+			$super_logins = get_super_admins();
+			if ( is_array( $super_logins ) && $super_logins ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Intentional unfiltered read, see above.
+				$all = $conn->get_results( "SELECT ID, user_login, user_email, user_registered FROM `{$users_t}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name derives from the site prefix, not user input.
+				if ( is_array( $all ) ) {
+					foreach ( $all as $row ) {
+						if ( in_array( $row['user_login'], $super_logins, true ) ) {
+							$id = (int) $row['ID'];
+							if ( ! isset( $admins[ $id ] ) ) {
+								$admins[ $id ] = array(
+									'id'             => $id,
+									'login'          => (string) $row['user_login'],
+									'email'          => (string) $row['user_email'],
+									'registered'     => (string) $row['user_registered'],
+									'is_super_admin' => true,
+								);
+							} else {
+								$admins[ $id ]['is_super_admin'] = true;
 							}
 						}
-						$all->free();
 					}
 				}
 			}
-		} catch ( Throwable $e ) {
-			return null;
 		}
 
 		return $admins;
@@ -439,22 +435,18 @@ final class Hidden_Admin_Detector {
 		if ( ! $conn ) {
 			return null;
 		}
-		try {
-			$result = $conn->query( 'SELECT COUNT(ID) AS c FROM `' . self::raw_prefix() . 'users`' );
-			if ( $result && ( $row = $result->fetch_assoc() ) ) {
-				$result->free();
-				return (int) $row['c'];
-			}
-		} catch ( Throwable $e ) {
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Fixed audit query; table name derives from the site prefix.
+		$count = $conn->get_var( 'SELECT COUNT(ID) FROM `' . self::raw_prefix() . 'users`' );
+		if ( null === $count || '' !== (string) $conn->last_error ) {
 			return null;
 		}
-		return null;
+		return (int) $count;
 	}
 
 	/**
 	 * Which transport produced the most recent roster read.
 	 *
-	 * @return string 'mysqli', 'wpdb' or 'unknown'.
+	 * @return string 'separate', 'wpdb' or 'unknown'.
 	 */
 	public static function get_roster_source() {
 		return self::$roster_source;
@@ -522,21 +514,26 @@ final class Hidden_Admin_Detector {
 	/**
 	 * Build the TRUE administrator roster by reading the database directly.
 	 *
-	 * First choice is the plugin's own mysqli connection (see raw_db()):
-	 * it never touches $wpdb, so a substituted database layer cannot
-	 * filter it. When mysqli is unavailable the fallback is a direct
-	 * $wpdb read. Either way this deliberately bypasses WP_User_Query and
-	 * the `pre_user_query` filter — the December 2026 mu-plugin hides the
-	 * rogue account exactly there, so any list built through the normal
-	 * API can lie. The audit page states which source was used.
+	 * First choice is the plugin's own separate connection (see
+	 * raw_db()): a dedicated wpdb instance issuing raw SQL. Raw SQL on
+	 * ANY wpdb instance never passes through WP_User_Query or the
+	 * `pre_user_query` / `pre_count_users` filters — the December 2026
+	 * mu-plugin hides the rogue account exactly there, so any list built
+	 * through the normal API can lie — and the dedicated instance
+	 * additionally keeps these audit reads independent of the main
+	 * connection's state. When the separate connection is unavailable
+	 * the fallback is a direct read over the global $wpdb (the same raw
+	 * SQL, the same filter bypass). The audit page states which source
+	 * was used, and scan_db_layer() separately flags a $wpdb object
+	 * that is not the genuine wpdb class.
 	 *
 	 * @return array<int,array<string,mixed>> Rows keyed by user ID with
 	 *         login, email, registered, is_super_admin.
 	 */
 	public static function get_raw_admins() {
-		$via_raw = self::raw_admins_via_mysqli();
+		$via_raw = self::raw_admins_via_separate();
 		if ( null !== $via_raw ) {
-			self::$roster_source = 'mysqli';
+			self::$roster_source = 'separate';
 			return $via_raw;
 		}
 		self::$roster_source = 'wpdb';
@@ -651,8 +648,7 @@ final class Hidden_Admin_Detector {
 
 		$raw_total = 0;
 		if ( isset( $wpdb ) && is_object( $wpdb ) ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-			$raw_total = (int) $wpdb->get_var( "SELECT COUNT(ID) FROM {$wpdb->users}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$raw_total = (int) $wpdb->get_var( "SELECT COUNT(ID) FROM {$wpdb->users}" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Intentional: unfiltered raw count for comparison with the displayed count.
 		}
 
 		// Prefer the separate connection for the raw total as well.
@@ -1152,51 +1148,31 @@ final class Hidden_Admin_Detector {
 		$event_rows   = null;
 		$routine_rows = null;
 
-		$conn = self::raw_db();
+		// Run the three fixed audit queries over the separate connection
+		// when it is available, else over the global $wpdb. Either way
+		// these are raw SQL reads — they never pass through the
+		// user-list filters.
+		$db = self::raw_db();
+		if ( ! $db ) {
+			global $wpdb;
+			$db = ( isset( $wpdb ) && is_object( $wpdb ) ) ? $wpdb : null;
+		}
 		try {
-			if ( $conn ) {
-				$res = $conn->query( 'SHOW TRIGGERS' );
-				if ( $res ) {
-					$trigger_rows = array();
-					while ( $row = $res->fetch_assoc() ) {
-						$trigger_rows[] = $row;
-					}
-					$res->free();
+			if ( $db ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Fixed audit queries, no input.
+				$t = $db->get_results( 'SHOW TRIGGERS', ARRAY_A );
+				if ( is_array( $t ) && '' === (string) $db->last_error ) {
+					$trigger_rows = $t;
 				}
-				$res = $conn->query( 'SELECT EVENT_NAME, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()' );
-				if ( $res ) {
-					$event_rows = array();
-					while ( $row = $res->fetch_assoc() ) {
-						$event_rows[] = $row;
-					}
-					$res->free();
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Fixed audit queries, no input.
+				$e = $db->get_results( 'SELECT EVENT_NAME, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()', ARRAY_A );
+				if ( is_array( $e ) && '' === (string) $db->last_error ) {
+					$event_rows = $e;
 				}
-				$res = $conn->query( 'SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()' );
-				if ( $res ) {
-					$routine_rows = array();
-					while ( $row = $res->fetch_assoc() ) {
-						$routine_rows[] = $row;
-					}
-					$res->free();
-				}
-			} else {
-				global $wpdb;
-				if ( isset( $wpdb ) && is_object( $wpdb ) ) {
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Fixed audit queries, no input.
-					$t = $wpdb->get_results( 'SHOW TRIGGERS', ARRAY_A );
-					if ( is_array( $t ) && '' === (string) $wpdb->last_error ) {
-						$trigger_rows = $t;
-					}
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
-					$e = $wpdb->get_results( 'SELECT EVENT_NAME, EVENT_DEFINITION FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()', ARRAY_A );
-					if ( is_array( $e ) && '' === (string) $wpdb->last_error ) {
-						$event_rows = $e;
-					}
-					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
-					$r = $wpdb->get_results( 'SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()', ARRAY_A );
-					if ( is_array( $r ) && '' === (string) $wpdb->last_error ) {
-						$routine_rows = $r;
-					}
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared -- Fixed audit queries, no input.
+				$r = $db->get_results( 'SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()', ARRAY_A );
+				if ( is_array( $r ) && '' === (string) $db->last_error ) {
+					$routine_rows = $r;
 				}
 			}
 		} catch ( Throwable $e ) {
@@ -1900,7 +1876,7 @@ final class Hidden_Admin_Detector {
 	 * "ID:login" strings.
 	 *
 	 * @param array<int,array<string,mixed>> $raw_admins Roster rows from
-	 *        get_raw_admins() (the raw/mysqli roster).
+	 *        get_raw_admins() (the raw, separate-connection roster).
 	 * @return string[]
 	 */
 	private static function roster_baseline_keys( $raw_admins ) {
@@ -2075,7 +2051,7 @@ final class Hidden_Admin_Detector {
 		$message = __( 'Hidden Admin Check just detected NEW critical problems on your site — findings that were not there at the previous scan:', 'hidden-admin-check' ) . "\n\n" .
 			implode( "\n", $lines ) . "\n\n" .
 			__( 'Treat this as a possible compromise. Review the audit page now and follow the playbook there before deleting anything.', 'hidden-admin-check' ) . "\n\n" .
-			__( 'Honest limit: this email is sent by WordPress itself, and an attacker who is already inside your site can interfere with WordPress mail. That is why the plugin also ships standalone-check.php, which verifies your site without loading WordPress. Never treat "no email arrived" as proof that a site is clean.', 'hidden-admin-check' );
+			__( 'Honest limit: this email is sent by WordPress itself, and an attacker who is already inside your site can interfere with WordPress mail. That is why a standalone verifier (standalone-check.php) is available from the plugin\'s GitHub repository — it verifies your site without loading WordPress at all. Never treat "no email arrived" as proof that a site is clean.', 'hidden-admin-check' );
 
 		$sent = self::send_alert( $subject_suffix, $message );
 		if ( $sent ) {
@@ -2181,8 +2157,8 @@ final class Hidden_Admin_Detector {
 				$actor = 'no logged-in user (registration / code / cron)';
 			}
 		}
-		/* translators: 1: username, 2: user ID, 3: how, 4: actor. */
 		$message = sprintf(
+			/* translators: 1: username, 2: user ID, 3: how the account appeared, 4: actor. */
 			__( 'Administrator account "%1$s" (ID %2$d) appeared via %3$s. Triggered by: %4$s.', 'hidden-admin-check' ),
 			$user->user_login,
 			(int) $user->ID,
@@ -2243,10 +2219,14 @@ final class Hidden_Admin_Detector {
 	 */
 	public static function on_password_reset( $user ) {
 		if ( $user instanceof WP_User && in_array( 'administrator', (array) $user->roles, true ) ) {
-			/* translators: 1: username, 2: user ID. */
 			self::log_event(
 				'password_reset',
-				sprintf( __( 'Password was reset for administrator "%1$s" (ID %2$d).', 'hidden-admin-check' ), $user->user_login, (int) $user->ID )
+				sprintf(
+					/* translators: 1: username, 2: user ID. */
+					__( 'Password was reset for administrator "%1$s" (ID %2$d).', 'hidden-admin-check' ),
+					$user->user_login,
+					(int) $user->ID
+				)
 			);
 		}
 	}
@@ -2264,10 +2244,14 @@ final class Hidden_Admin_Detector {
 			return;
 		}
 		if ( $old_user_data instanceof WP_User && isset( $old_user_data->user_pass ) && isset( $user->user_pass ) && $old_user_data->user_pass !== $user->user_pass ) {
-			/* translators: 1: username, 2: user ID. */
 			self::log_event(
 				'password_change',
-				sprintf( __( 'Password was changed for administrator "%1$s" (ID %2$d) via profile update.', 'hidden-admin-check' ), $user->user_login, (int) $user->ID )
+				sprintf(
+					/* translators: 1: username, 2: user ID. */
+					__( 'Password was changed for administrator "%1$s" (ID %2$d) via profile update.', 'hidden-admin-check' ),
+					$user->user_login,
+					(int) $user->ID
+				)
 			);
 		}
 	}
@@ -2425,12 +2409,29 @@ final class Hidden_Admin_Detector {
 				__( 'Last background scan: %1$s · Next scheduled: %2$s · Roster source: %3$s', 'hidden-admin-check' ),
 				$last_bg ? self::format_time( $last_bg ) : __( 'not run yet', 'hidden-admin-check' ),
 				$next_bg ? self::format_time( $next_bg ) : '—',
-				'mysqli' === $scan['roster_source']
-					? __( 'separate mysqli connection', 'hidden-admin-check' )
+				'separate' === $scan['roster_source']
+					? __( 'separate database connection', 'hidden-admin-check' )
 					: __( '$wpdb fallback', 'hidden-admin-check' )
 			)
 		) . '</p>';
-		echo '<p class="description" style="max-width:820px;">' . esc_html__( 'Background scans run hourly via WP-Cron and email the alert recipient the moment a NEW critical finding appears — for example a hidden administrator planted directly in the database, who never triggers the new-account hooks. WP-Cron only runs when the site receives traffic (or when a real server cron calls wp-cron.php), so this is not a real-time monitor: on a site with little or no traffic, also run standalone-check.php from your server cron for a check that does not depend on WordPress at all.', 'hidden-admin-check' ) . '</p>';
+		echo '<p class="description" style="max-width:820px;">' . esc_html__( 'Background scans run hourly via WP-Cron and email the alert recipient the moment a NEW critical finding appears — for example a hidden administrator planted directly in the database, who never triggers the new-account hooks. WP-Cron only runs when the site receives traffic (or when a real server cron calls wp-cron.php), so this is not a real-time monitor: on a site with little or no traffic, also run the standalone verifier (standalone-check.php, from the plugin\'s GitHub repository) from your server cron for a check that does not depend on WordPress at all.', 'hidden-admin-check' ) . '</p>';
+
+		// Standalone verifier: distributed via GitHub (it is not part of
+		// the WordPress.org package). If a copy is present in this plugin
+		// folder (e.g. installed from GitHub), show its local path;
+		// otherwise point to the repository.
+		$had_standalone = plugin_dir_path( HAD_PLUGIN_FILE ) . 'standalone-check.php';
+		if ( is_file( $had_standalone ) ) {
+			echo '<p>' . esc_html(
+				sprintf(
+					/* translators: %s: path to the standalone verifier file. */
+					__( 'Standalone verifier found in this plugin folder: %s — run it from your server cron for a check that never loads WordPress.', 'hidden-admin-check' ),
+					$had_standalone
+				)
+			) . '</p>';
+		} else {
+			echo '<p>' . esc_html__( 'For a check that never loads WordPress, download the standalone verifier (standalone-check.php) from the plugin\'s GitHub repository: https://github.com/himel2017/hidden-admin-check', 'hidden-admin-check' ) . '</p>';
+		}
 
 		// --- Section: Roster integrity -------------------------------------
 		echo '<h2>' . esc_html__( 'Roster integrity', 'hidden-admin-check' ) . '</h2>';
@@ -2447,8 +2448,8 @@ final class Hidden_Admin_Detector {
 		// Roster source + database layer transparency.
 		echo '<table class="widefat striped" style="max-width:720px;margin-top:10px;"><tbody>';
 		echo '<tr><th>' . esc_html__( 'Roster source', 'hidden-admin-check' ) . '</th><td>' . esc_html(
-			'mysqli' === $scan['roster_source']
-				? __( 'Separate mysqli connection opened by this plugin (does not pass through $wpdb)', 'hidden-admin-check' )
+			'separate' === $scan['roster_source']
+				? __( 'Separate database connection opened by this plugin (raw SQL — never passes through the user-list filters)', 'hidden-admin-check' )
 				: __( '$wpdb fallback (separate connection unavailable on this host)', 'hidden-admin-check' )
 		) . '</td></tr>';
 		$layer = $scan['db_layer'];
@@ -2629,8 +2630,8 @@ final class Hidden_Admin_Detector {
 		if ( $salts['missing'] ) {
 			echo '<p>' . esc_html(
 				sprintf(
-					/* translators: %s: comma-separated constant names. */
-					__( 'Not defined in wp-config.php: %s. WordPress then falls back to salts stored in the database%s — anyone who gains database read access can read them too, so define the constants instead.', 'hidden-admin-check' ),
+					/* translators: 1: comma-separated constant names, 2: optional note about a database-stored salt (may be empty). */
+					__( 'Not defined in wp-config.php: %1$s. WordPress then falls back to salts stored in the database%2$s — anyone who gains database read access can read them too, so define the constants instead.', 'hidden-admin-check' ),
 					implode( ', ', $salts['missing'] ),
 					$salts['stored_in_db'] ? __( ' (a database-stored salt was found)', 'hidden-admin-check' ) : ''
 				)

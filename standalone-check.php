@@ -28,6 +28,16 @@
  *   2 — could not run (wp-config not found, constants missing, or the
  *       database connection failed). "Could not run" is NOT "clean".
  *
+ * DISTRIBUTION
+ * ------------
+ * This file is intentionally distributed via the plugin's GitHub
+ * repository (https://github.com/himel2017/hidden-admin-check), NOT in
+ * the WordPress.org plugin zip. It is a WordPress-free CLI tool: the
+ * direct mysqli connection, fwrite() output and unescaped plain-text
+ * printing that WordPress.org's automated Plugin Check flags are
+ * correct and deliberate here, because this script's whole purpose is
+ * to run where WordPress and its APIs cannot be trusted.
+ *
  * WEB ACCESS
  * ----------
  * Do not leave this file web-accessible if you can avoid it: run it,

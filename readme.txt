@@ -4,11 +4,11 @@ Tags: security, admin, audit, users, malware scanner
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.2.1
+Stable tag: 1.2.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Detects hidden administrator accounts, rogue must-use plugins and backdoor settings — alerts you the moment a new admin appears, and runs hourly background scans that email you the instant a hidden admin is found.
+Detects hidden administrator accounts, rogue must-use plugins and backdoor settings — and emails you the moment a new or hidden admin appears.
 
 == Description ==
 
@@ -40,7 +40,7 @@ Hidden Admin Check reads the database **directly** — over a separate connectio
 * **Instant event alerts:** when an administrator account is created, promoted, or added to a site, you get an email alert the moment it happens, plus a persistent dashboard warning and an entry in the event log. Admin password resets and changes are logged too.
 * **Hourly background scans:** every hour the plugin re-runs its full check in the background (WP-Cron) — including the database roster diff — and emails you **the moment a hidden administrator or any other new critical finding appears**, even one planted silently (direct database insert, a recreating trigger, an account hidden after creation) that never triggers the account hooks. Each finding is fingerprinted, so you are emailed once per new problem — never spammed with repeats for the same finding — and if a problem disappears and comes back, you are alerted again.
 
-Honest limit, stated plainly: WP-Cron runs when your site gets traffic (or when a real server cron calls it), so the background scan is hourly, not real-time — and an attacker already inside a site can interfere with WordPress mail. That is why the plugin also ships `standalone-check.php`, which verifies the roster without loading WordPress at all. No alert is never proof of a clean site.
+Honest limit, stated plainly: WP-Cron runs when your site gets traffic (or when a real server cron calls it), so the background scan is hourly, not real-time — and an attacker already inside a site can interfere with WordPress mail. That is why a standalone verifier (`standalone-check.php`, distributed via the plugin's GitHub repository) is available: it verifies the roster without loading WordPress at all. No alert is never proof of a clean site.
 
 **Detection and alerting only.** The plugin never deletes users or files automatically. It makes **no external network calls** — every check runs locally on your own site.
 
@@ -56,11 +56,11 @@ Find everything under **Users → Admin Audit**, with a clear OK / warnings / CR
 
 = How is this different from the normal Users screen? =
 
-The Users screen is built with `WP_User_Query`, which plugins can filter — that is exactly how the December 2026 mu-plugin hid its rogue admin. This plugin reads the users and usermeta tables directly — over a separate mysqli connection it opens itself from your wp-config.php credentials, so a malicious `db.php` drop-in that replaces `$wpdb` cannot filter the answer — then compares the two lists. Anything in the database but not on screen is flagged. The audit page states which connection source was used.
+The Users screen is built with `WP_User_Query`, which plugins can filter — that is exactly how the December 2026 mu-plugin hid its rogue admin. This plugin reads the users and usermeta tables directly — over a separate database connection (a dedicated wpdb instance it opens itself from your wp-config.php credentials). The hiding works through the user-query and count filters, which raw SQL never passes through — and the plugin separately flags a `$wpdb` object that is not the genuine wpdb class (a substituted `db.php` drop-in) — then compares the two lists. Anything in the database but not on screen is flagged. The audit page states which connection source was used.
 
 = Can I verify the result without trusting the plugin? =
 
-Yes — and you should on a site you suspect is compromised. Any plugin runs inside the WordPress it audits, so attacker code can in principle blind it: no alert is never proof of a clean site. Run this SQL in phpMyAdmin (adjust the `wp_` prefix if needed): `SELECT u.ID, u.user_login, u.user_email FROM wp_users u INNER JOIN wp_usermeta m ON m.user_id = u.ID AND m.meta_key = 'wp_capabilities' WHERE m.meta_value LIKE '%administrator%';` — and `SHOW TRIGGERS;` for database-level persistence. The plugin also ships `standalone-check.php`, which prints the same roster without loading WordPress at all (command line: `php standalone-check.php`).
+Yes — and you should on a site you suspect is compromised. Any plugin runs inside the WordPress it audits, so attacker code can in principle blind it: no alert is never proof of a clean site. Run this SQL in phpMyAdmin (adjust the `wp_` prefix if needed): `SELECT u.ID, u.user_login, u.user_email FROM wp_users u INNER JOIN wp_usermeta m ON m.user_id = u.ID AND m.meta_key = 'wp_capabilities' WHERE m.meta_value LIKE '%administrator%';` — and `SHOW TRIGGERS;` for database-level persistence. A standalone verifier, `standalone-check.php`, is distributed via the plugin's GitHub repository (https://github.com/himel2017/hidden-admin-check): it prints the same roster without loading WordPress at all (command line: `php standalone-check.php`).
 
 = Will it slow down my site? =
 
@@ -83,6 +83,9 @@ Yes. Super admins are included in the roster, the `site_admins` option is listed
 No. There are no external network calls, no tracking, and no data leaves your site. Alert emails go only to your own configured address.
 
 == Changelog ==
+
+= 1.2.2 — 10 December 2026 =
+* WordPress.org automated-check fixes: the separate connection is now a dedicated wpdb instance instead of a direct mysqli connection (the hiding technique works through the user-query/count filters, which raw SQL on any wpdb instance never passes through, so the protection is unchanged); the standalone verifier is now distributed via the plugin's GitHub repository instead of the WordPress.org zip, with the audit page linking to it; translator comments and ordered placeholders corrected; removed the Domain Path header.
 
 = 1.2.1 — 10 December 2026 =
 * Fix: the background scan now also emails the owner when a NEW administrator account appears between scans — for example one planted directly in the database, fully visible, with the standard Administrator role. Such an account fires no account-creation hook and is not hidden, so previously it only showed as a roster flag and never triggered an email. Each scan now diffs the administrator roster against the roster stored by the previous scan; the first scan after activation stores the current roster as a silent baseline, so existing administrators never trigger this alert.
@@ -110,8 +113,11 @@ No. There are no external network calls, no tracking, and no data leaves your si
 
 == Upgrade Notice ==
 
+= 1.2.2 =
+WordPress.org review fixes only: the separate roster connection is now a dedicated wpdb instance, the standalone verifier moved to GitHub, and translation/header issues were corrected. No detection behaviour changes.
+
 = 1.2.1 =
-Background scans now also email you when a new administrator account appears between scans (e.g. planted directly in the database), and alert state is only recorded after the alert email actually sends — a failed send is logged and retried on the next scan instead of being silently marked as alerted.
+Background scans now also email you when a new administrator account appears between scans (e.g. planted directly in the database). Alert state is recorded only after the email actually sends — a failed send is logged and retried.
 
 = 1.2.0 =
 Adds hourly background scans with instant, fingerprint-deduped email alerts for new critical findings (including silently planted hidden admins), background-scan status on the audit page, and cron cleanup on deactivation/uninstall.

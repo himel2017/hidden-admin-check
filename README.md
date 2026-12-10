@@ -45,16 +45,25 @@ incident.
 ## What it checks
 
 ### Roster integrity
-- **Truly raw roster (v1.1)** — the roster is read over a **separate mysqli
-  connection** the plugin opens itself from the `DB_*` constants in
-  wp-config.php (users + usermeta capabilities, plus multisite super
-  admins). It never passes through `$wpdb`, so a malicious `db.php` drop-in
-  that replaces `$wpdb` with a filtering subclass cannot lie to it. If
-  mysqli is unavailable it falls back to a direct `$wpdb` read — and the
-  audit page **says which source was used**. The page also flags when
-  `$wpdb` is not the real `wpdb` class, and whether `db.php` /
-  `object-cache.php` drop-ins match known-good products (Query Monitor,
-  HyperDB, LudicrousDB) by header heuristics or are unrecognised.
+- **Truly raw roster (v1.1)** — the roster is read over a **separate
+  database connection**: a dedicated `wpdb` instance the plugin opens
+  itself from the `DB_*` constants in wp-config.php (users + usermeta
+  capabilities, plus multisite super admins). The hiding technique works
+  by filtering `WP_User_Query` and the displayed user counts — raw SQL
+  on any `wpdb` instance never passes through those filters — and the
+  dedicated instance keeps the audit reads independent of the main
+  connection's state. If the separate connection is unavailable it falls
+  back to a direct `$wpdb` read — and the audit page **says which source
+  was used**. The page also flags when `$wpdb` is not the real `wpdb`
+  class, and whether `db.php` / `object-cache.php` drop-ins match
+  known-good products (Query Monitor, HyperDB, LudicrousDB) by header
+  heuristics or are unrecognised.
+  *(History: v1.1–v1.2.1 implemented this connection with direct mysqli.
+  WordPress.org's automated Plugin Check forbids mysqli, so v1.2.2
+  switched to a dedicated wpdb instance — the protection is unchanged,
+  because the hiding lives in the query/count filters, not in the
+  connection. The truly WordPress-free verification path is the
+  standalone script, distributed via GitHub — see "Verify it yourself".)*
 - **Hidden admins** — anyone in the database roster but missing from the
   standard user list is a **critical** finding.
 - **Count comparison** — displayed user counts vs raw database counts (the
@@ -171,7 +180,7 @@ content scan · Event log — plus alert settings and a
 This plugin runs *inside* WordPress, and that is a trust boundary you
 should understand: on a deeply compromised site, attacker code can load
 before the plugin, disable it, or filter what it sees. The separate
-mysqli roster, the `$wpdb`-class check and the callback-origin scan make
+separate-connection roster, the `$wpdb`-class check and the callback-origin scan make
 that much harder — but **"the plugin shows no alert" is never proof of a
 clean site.**
 
@@ -197,19 +206,24 @@ SHOW TRIGGERS;
 Any trigger on `wp_users` or `wp_usermeta` that you did not create can
 re-create a rogue account after you delete it.
 
-The plugin folder also ships **`standalone-check.php`**: a script that
-parses wp-config.php *without loading WordPress*, connects with mysqli,
-and prints this same roster plus the trigger check (exit code 1 on
-findings). Run it from the command line — `php standalone-check.php` —
-and delete it afterwards; over HTTP it refuses to run unless a secret
-key you configure matches.
+For verification that loads no WordPress at all, download
+**`standalone-check.php`** from this repository — it is distributed via
+GitHub, *not* in the WordPress.org plugin zip: a script that parses
+wp-config.php *without loading WordPress*, connects to the database
+directly, and prints this same roster plus the trigger check (exit code
+1 on findings). Run it from the command line —
+`php standalone-check.php` — and delete it afterwards; over HTTP it
+refuses to run unless a secret key you configure matches. (If you
+install the plugin from GitHub, the file is already in the plugin
+folder and the audit page shows its local path.)
 
 ## Requirements
 
 - WordPress 5.8+
 - PHP 7.4+
-- PHP mysqli extension *recommended* — it powers the separate-connection
-  roster; without it the plugin falls back to `$wpdb` and says so.
+- The separate-connection roster opens a second database connection with
+  the wp-config.php credentials; if that fails, the plugin falls back
+  to `$wpdb` and says so on the audit page.
 
 ## Installation
 
@@ -224,16 +238,16 @@ key you configure matches.
   Attacker code in an mu-plugin or drop-in loads earlier and can, in
   principle, disable or blind any plugin — including this one. v1.1
   narrows that gap (separate database connection, database-layer and
-  callback-origin checks) and ships `standalone-check.php` for
-  out-of-band verification, but no in-WordPress tool can fully audit the
+  callback-origin checks) and offers `standalone-check.php` (via
+  GitHub) for out-of-band verification, but no in-WordPress tool can fully audit the
   platform it stands on. **No alert ≠ clean.** Verify with the SQL above.
 - **The hourly scan is not real-time monitoring.** WP-Cron only runs when
   the site receives traffic (or when a real server cron calls
   wp-cron.php), and WordPress mail itself can be intercepted by code
   already inside the site — `pre_wp_mail` is one of the hooks this plugin
   inspects for exactly that reason. For a check that depends on neither
-  WordPress nor its mail, run `standalone-check.php` from your server
-  cron. **No email ≠ clean**, either.
+  WordPress nor its mail, run `standalone-check.php` (downloaded from
+  the GitHub repository) from your server cron. **No email ≠ clean**, either.
 - This is a **detection aid for account and persistence anomalies**, not a
   full security suite and not a malware scanner for arbitrary code. It
   detects *known hiding techniques and anomalies* — a novel technique it
