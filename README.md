@@ -145,6 +145,13 @@ incident.
   and comes back, it alerts again. Every alert email sent is recorded in
   the event log. The audit page shows when the last background scan ran
   and when the next is due.
+- The background scan also emails when a **new administrator account
+  appears between scans** (v1.2.1) — even a fully visible one planted
+  directly in the database with the standard Administrator role, which
+  fires no account hook and is not hidden. Each scan diffs the roster
+  against the previous scan's stored roster; the first scan after
+  activation stores the current roster as a silent baseline, so
+  administrators who were already there never trigger it.
 - **Password resets and password changes** on administrator accounts are
   logged as info events in the same log.
 - A site-wide admin notice appears **only** when critical findings exist

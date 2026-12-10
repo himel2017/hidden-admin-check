@@ -2,6 +2,48 @@
 
 All notable changes to Hidden Admin Check.
 
+## [1.2.1] — 2026-12-10
+
+Two fixes, both found by live-testing v1.2.0 against a planted attack —
+exactly what the live test exists for.
+
+### Background scan now emails on a NEW administrator, not only critical findings
+- v1.2.0's scheduled scan only emailed on new *critical* findings. A
+  brand-new administrator planted between scans — direct SQL insert,
+  fully visible, standard Administrator role, no `user_register` hook
+  ever fired — is not hidden and breaks no critical rule, so it only
+  ever showed as a roster flag on the audit page and never emailed the
+  owner.
+- Each fresh scan now diffs the current admin roster (from the
+  raw/mysqli roster) against the roster stored by the previous fresh
+  scan (`had_prev_admin_roster`, an ID+login set). Any account present
+  now that was not in the stored roster becomes an alertable finding
+  with the key `new_admin:{id}:{login}`, treated as critical for
+  alerting: the email lists it as "New administrator account appeared:
+  {login} (ID {id}, registered {date}) — if you did not create this
+  account, treat your site as compromised", with the subject
+  "CRITICAL — new administrator account appeared" when it is the
+  headline finding. The keys flow through the same fingerprint/dedupe
+  state machine as every other alert key.
+- The very first scan after activation has no stored roster: it stores
+  the current roster silently as the baseline and never fires this
+  alert for pre-existing administrators.
+- Accounts created through WordPress itself were already emailed about
+  by the account hooks the moment they appeared; the hook handler now
+  also adds them to the baseline, so the scan diff does not email about
+  the same account a second time.
+
+### Alert state is recorded only after the email actually sends
+- v1.2.0 stored the dedupe fingerprint/key set *before and regardless
+  of* the `wp_mail()` result. On a site with broken mail, findings were
+  marked "alerted" without any email leaving — and were never retried.
+- Now the fingerprint, key set and roster baseline are persisted only
+  after `send_alert()` returns true (or when there is nothing new to
+  send, or when the owner has email alerts disabled — a choice, not a
+  failure). A failed send leaves the previously stored state untouched,
+  is written to the event log as `critical_alert_failed`, and the next
+  fresh scan sees the same findings as new and retries the alert.
+
 ## [1.2.0] — 2026-12-10
 
 Same rules as v1: detection, audit and alerting only — never auto-deletes,

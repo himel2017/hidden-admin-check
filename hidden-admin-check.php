@@ -3,7 +3,7 @@
  * Plugin Name:       Hidden Admin Check
  * Plugin URI:        https://github.com/himel2017/hidden-admin-check
  * Description:       Detects hidden administrator accounts, rogue must-use plugins and other signs of the December 2026 ExtendThemes notification-feed compromise. Audit and alerting only — it never deletes users or files automatically.
- * Version:           1.2.0
+ * Version:           1.2.1
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Md Rashedul Islam Siraji
@@ -25,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'HAD_VERSION', '1.2.0' );
+define( 'HAD_VERSION', '1.2.1' );
 define( 'HAD_PLUGIN_FILE', __FILE__ );
 
 /**
@@ -194,6 +194,9 @@ final class Hidden_Admin_Detector {
 		if ( false === get_option( 'had_last_scheduled_scan', false ) ) {
 			add_option( 'had_last_scheduled_scan', 0 );
 		}
+		if ( false === get_option( 'had_prev_admin_roster', false ) ) {
+			add_option( 'had_prev_admin_roster', '' ); // '' until the first fresh scan stores the baseline roster (v1.2.1).
+		}
 		self::schedule_scan();
 	}
 
@@ -220,6 +223,7 @@ final class Hidden_Admin_Detector {
 		delete_option( 'had_critical_fingerprint' );
 		delete_option( 'had_critical_keys' );
 		delete_option( 'had_last_scheduled_scan' );
+		delete_option( 'had_prev_admin_roster' );
 		delete_transient( 'had_last_scan' );
 		if ( is_multisite() ) {
 			delete_site_option( 'had_event_log' );
@@ -1739,10 +1743,19 @@ final class Hidden_Admin_Detector {
 
 		$scan['status'] = $critical > 0 ? 'critical' : ( $warnings > 0 ? 'warnings' : 'ok' );
 
+		// v1.2.1: diff the roster against the roster stored by the
+		// previous fresh scan. An administrator who appears between
+		// scans — planted by SQL, fully visible, standard Administrator
+		// role — fires no user_register hook and is not "hidden", so
+		// without this diff nothing would ever email the owner about
+		// them. On the very first scan there is no stored roster: the
+		// diff is empty and the roster becomes the silent baseline.
+		$scan['new_admins'] = self::detect_new_admins( $raw_admins );
+
 		set_transient( 'had_last_scan', $scan, 30 * MINUTE_IN_SECONDS );
 
 		// v1.2: instant owner alert. This runs only on a FRESH scan
-		// (never on a cache read): if the critical-findings set contains
+		// (never on a cache read): if the alertable-findings set contains
 		// anything not previously recorded, email the owner right now.
 		self::maybe_alert_new_criticals( $scan );
 
@@ -1770,10 +1783,12 @@ final class Hidden_Admin_Detector {
 	}
 
 	/**
-	 * The critical findings of a scan as a stable key => plain-language
-	 * line map. Keys identify a finding across scans (user ID + login for
-	 * admins, file name for files, object name for database objects), so
-	 * the same finding always produces the same key.
+	 * The alertable findings of a scan as a stable key => plain-language
+	 * line map: every critical finding, plus (v1.2.1) administrators who
+	 * appeared since the previous fresh scan. Keys identify a finding
+	 * across scans (user ID + login for admins, file name for files,
+	 * object name for database objects), so the same finding always
+	 * produces the same key.
 	 *
 	 * @param array<string,mixed> $scan A scan result from run_scan().
 	 * @return array<string,string>
@@ -1789,6 +1804,17 @@ final class Hidden_Admin_Detector {
 				(int) $id,
 				$admin['email']
 			);
+		}
+		if ( ! empty( $scan['new_admins'] ) && is_array( $scan['new_admins'] ) ) {
+			foreach ( $scan['new_admins'] as $id => $admin ) {
+				$items[ 'new_admin:' . (int) $id . ':' . $admin['login'] ] = sprintf(
+					/* translators: 1: username, 2: user ID, 3: registration date. */
+					__( 'New administrator account appeared: %1$s (ID %2$d, registered %3$s) — if you did not create this account, treat your site as compromised. It was not in the administrator roster at the previous scan, and it appeared without any of the usual account-creation hooks firing.', 'hidden-admin-check' ),
+					$admin['login'],
+					(int) $id,
+					$admin['registered']
+				);
+			}
 		}
 		foreach ( $scan['ioc_mu_hits'] as $hit ) {
 			$items[ 'ioc_mu:' . $hit['file'] ] = sprintf(
@@ -1870,16 +1896,120 @@ final class Hidden_Admin_Detector {
 	}
 
 	/**
-	 * Instant owner alert for NEW critical findings.
+	 * The stored administrator-roster baseline as a sorted set of
+	 * "ID:login" strings.
 	 *
-	 * Compares the scan's critical-findings fingerprint with the stored
-	 * one. When it differs AND at least one finding key was never
-	 * recorded before, ONE email goes to the alert recipient immediately
-	 * and the send is written to the event log. The stored fingerprint
-	 * and key set are updated on every fresh scan — including when
-	 * findings only disappeared — so a finding that goes away and comes
-	 * back is NEW again and re-alerts, while a finding that simply stays
-	 * put never emails twice.
+	 * @param array<int,array<string,mixed>> $raw_admins Roster rows from
+	 *        get_raw_admins() (the raw/mysqli roster).
+	 * @return string[]
+	 */
+	private static function roster_baseline_keys( $raw_admins ) {
+		$set = array();
+		foreach ( (array) $raw_admins as $id => $admin ) {
+			$login = isset( $admin['login'] ) ? (string) $admin['login'] : '';
+			$set[] = (int) $id . ':' . $login;
+		}
+		sort( $set );
+		return $set;
+	}
+
+	/**
+	 * Administrators present in the current roster who were NOT in the
+	 * roster stored by the previous fresh scan (v1.2.1).
+	 *
+	 * This is what catches an admin planted directly in the database
+	 * between scans: fully visible, standard Administrator role, and no
+	 * user_register / set_user_role hook ever fired, so the event alerts
+	 * never saw them — and because they are not hidden, the hidden-admin
+	 * diff never flagged them either.
+	 *
+	 * @param array<int,array<string,mixed>> $raw_admins Current roster.
+	 * @return array<int,array<string,mixed>> New admins, keyed by user
+	 *         ID. Empty on the very first scan after activation, when no
+	 *         previous roster is stored — that roster becomes the silent
+	 *         baseline instead (see record_alert_state()).
+	 */
+	private static function detect_new_admins( $raw_admins ) {
+		$stored = get_option( 'had_prev_admin_roster', false );
+		if ( ! is_array( $stored ) ) {
+			return array(); // No baseline yet — never fire on the first scan.
+		}
+		$new = array();
+		foreach ( (array) $raw_admins as $id => $admin ) {
+			$login = isset( $admin['login'] ) ? (string) $admin['login'] : '';
+			if ( ! in_array( (int) $id . ':' . $login, $stored, true ) ) {
+				$new[ (int) $id ] = $admin;
+			}
+		}
+		return $new;
+	}
+
+	/**
+	 * Add one account to the stored roster baseline, if a baseline
+	 * exists (v1.2.1).
+	 *
+	 * Used by the account-hook handler: an admin who appeared through
+	 * user_register / set_user_role / add_user_to_blog was already
+	 * emailed about the moment it happened, so the background scan's
+	 * roster diff must not email about the same account a second time.
+	 *
+	 * @param int    $user_id User ID.
+	 * @param string $login   Username.
+	 */
+	private static function baseline_add_admin( $user_id, $login ) {
+		$stored = get_option( 'had_prev_admin_roster', false );
+		if ( ! is_array( $stored ) ) {
+			return; // No baseline yet — the first scan stores one silently.
+		}
+		$key = (int) $user_id . ':' . (string) $login;
+		if ( ! in_array( $key, $stored, true ) ) {
+			$stored[] = $key;
+			sort( $stored );
+			update_option( 'had_prev_admin_roster', $stored );
+		}
+	}
+
+	/**
+	 * Persist the "already handled" state for a fresh scan: the findings
+	 * fingerprint + key set, and the current roster as the baseline the
+	 * next scan diffs against.
+	 *
+	 * v1.2.1: this is called ONLY when there is nothing to email, when
+	 * email alerts are disabled by the owner, or AFTER send_alert() has
+	 * returned true. It is deliberately NOT called when a send fails —
+	 * marking findings "alerted" when no email ever left the site (the
+	 * v1.2.0 behaviour on broken-mail sites) would silence them forever.
+	 *
+	 * @param string              $fingerprint Fingerprint of $keys.
+	 * @param string[]            $keys        Current alertable-finding keys.
+	 * @param array<string,mixed> $scan        The fresh scan.
+	 */
+	private static function record_alert_state( $fingerprint, $keys, $scan ) {
+		update_option( 'had_critical_fingerprint', $fingerprint );
+		update_option( 'had_critical_keys', $keys );
+		if ( isset( $scan['raw_admins'] ) && is_array( $scan['raw_admins'] ) ) {
+			update_option( 'had_prev_admin_roster', self::roster_baseline_keys( $scan['raw_admins'] ) );
+		}
+	}
+
+	/**
+	 * Instant owner alert for NEW alertable findings.
+	 *
+	 * Compares the scan's findings fingerprint with the stored one. When
+	 * it differs AND at least one finding key was never recorded before,
+	 * ONE email goes to the alert recipient immediately and the send is
+	 * written to the event log. The stored state is then updated — so a
+	 * finding that goes away and comes back is NEW again and re-alerts,
+	 * while a finding that simply stays put never emails twice.
+	 *
+	 * v1.2.1 changes:
+	 *  - The alertable set now includes administrators who appeared
+	 *    since the previous scan (see detect_new_admins()).
+	 *  - The stored fingerprint/keys/roster are updated only AFTER a
+	 *    successful send. When wp_mail() fails (broken mail transport),
+	 *    the previously stored state is left untouched and the failure
+	 *    is logged as 'critical_alert_failed', so the next fresh scan
+	 *    sees the same findings as new and retries the alert.
 	 *
 	 * @param array<string,mixed> $scan A fresh scan result from run_scan().
 	 */
@@ -1890,7 +2020,13 @@ final class Hidden_Admin_Detector {
 		$fingerprint        = self::critical_fingerprint( $keys );
 		$stored_fingerprint = (string) get_option( 'had_critical_fingerprint', '' );
 		if ( $fingerprint === $stored_fingerprint ) {
-			return; // Nothing changed since the last recorded scan.
+			// Nothing changed since the last recorded scan. Still refresh
+			// the roster baseline, so silent removals are tracked and the
+			// first scan after activation stores its silent baseline.
+			if ( isset( $scan['raw_admins'] ) && is_array( $scan['raw_admins'] ) ) {
+				update_option( 'had_prev_admin_roster', self::roster_baseline_keys( $scan['raw_admins'] ) );
+			}
+			return;
 		}
 
 		$recorded_keys = get_option( 'had_critical_keys', array() );
@@ -1899,27 +2035,42 @@ final class Hidden_Admin_Detector {
 		}
 		$new_keys = array_values( array_diff( $keys, $recorded_keys ) );
 
-		// Always record the current state, even when nothing is new:
-		// a disappeared finding is forgotten, so its return re-alerts.
-		update_option( 'had_critical_fingerprint', $fingerprint );
-		update_option( 'had_critical_keys', $keys );
-
 		if ( ! $new_keys ) {
-			return; // Findings only disappeared — never email about that.
+			// Findings only disappeared — never email about that, but do
+			// record the new state: a disappeared finding is forgotten,
+			// so its return is new again and re-alerts.
+			self::record_alert_state( $fingerprint, $keys, $scan );
+			return;
+		}
+
+		if ( ! get_option( 'had_alerts_enabled', 1 ) ) {
+			// The owner has email alerts off — that is a choice, not a
+			// send failure. Record the state (the audit page and the
+			// site-wide notice still show the findings) and send nothing.
+			self::record_alert_state( $fingerprint, $keys, $scan );
+			return;
 		}
 
 		$has_hidden_admin = false;
+		$has_new_admin    = false;
 		$lines            = array();
 		foreach ( $new_keys as $key ) {
 			if ( 0 === strpos( $key, 'hidden_admin:' ) ) {
 				$has_hidden_admin = true;
 			}
+			if ( 0 === strpos( $key, 'new_admin:' ) ) {
+				$has_new_admin = true;
+			}
 			$lines[] = '- ' . $items[ $key ];
 		}
 
-		$subject_suffix = $has_hidden_admin
-			? __( 'CRITICAL — hidden administrator detected', 'hidden-admin-check' )
-			: __( 'CRITICAL — new critical security finding', 'hidden-admin-check' );
+		if ( $has_hidden_admin ) {
+			$subject_suffix = __( 'CRITICAL — hidden administrator detected', 'hidden-admin-check' );
+		} elseif ( $has_new_admin ) {
+			$subject_suffix = __( 'CRITICAL — new administrator account appeared', 'hidden-admin-check' );
+		} else {
+			$subject_suffix = __( 'CRITICAL — new critical security finding', 'hidden-admin-check' );
+		}
 
 		$message = __( 'Hidden Admin Check just detected NEW critical problems on your site — findings that were not there at the previous scan:', 'hidden-admin-check' ) . "\n\n" .
 			implode( "\n", $lines ) . "\n\n" .
@@ -1938,6 +2089,22 @@ final class Hidden_Admin_Detector {
 					count( $keys )
 				)
 			);
+			// Only now — the email really left — may the findings be
+			// recorded as alerted.
+			self::record_alert_state( $fingerprint, $keys, $scan );
+		} else {
+			self::log_event(
+				'critical_alert_failed',
+				sprintf(
+					/* translators: 1: new findings count, 2: total findings count. */
+					__( 'Instant alert email FAILED to send: %1$d new critical finding(s) detected (%2$d in total). The findings were NOT marked as alerted — the next scan will try to email again. Check that this site can send mail.', 'hidden-admin-check' ),
+					count( $new_keys ),
+					count( $keys )
+				)
+			);
+			// Deliberately record NOTHING: the stored fingerprint, key
+			// set and roster baseline stay as they were, so the next
+			// fresh scan sees the same findings as new and retries.
 		}
 	}
 
@@ -2024,6 +2191,10 @@ final class Hidden_Admin_Detector {
 		);
 		self::log_event( 'new_admin', $message );
 		self::send_alert( __( 'New administrator account', 'hidden-admin-check' ), $message );
+		// This account was already alerted on, the moment it happened:
+		// add it to the roster baseline so the background scan's diff
+		// does not email about it a second time (v1.2.1).
+		self::baseline_add_admin( (int) $user->ID, $user->user_login );
 		delete_transient( 'had_last_scan' );
 	}
 

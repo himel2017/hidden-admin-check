@@ -4,7 +4,7 @@ Tags: security, admin, audit, users, malware scanner
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.2.0
+Stable tag: 1.2.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -84,6 +84,10 @@ No. There are no external network calls, no tracking, and no data leaves your si
 
 == Changelog ==
 
+= 1.2.1 — 10 December 2026 =
+* Fix: the background scan now also emails the owner when a NEW administrator account appears between scans — for example one planted directly in the database, fully visible, with the standard Administrator role. Such an account fires no account-creation hook and is not hidden, so previously it only showed as a roster flag and never triggered an email. Each scan now diffs the administrator roster against the roster stored by the previous scan; the first scan after activation stores the current roster as a silent baseline, so existing administrators never trigger this alert.
+* Fix: alert state is now recorded only AFTER the alert email has actually been sent. Previously the dedupe fingerprint was stored whether or not wp_mail() succeeded, so on a site with broken mail the findings were marked "alerted" without any email leaving, and were never retried. Now a failed send leaves the stored state untouched, is logged as a failed alert attempt, and the next scan retries the email.
+
 = 1.2.0 — 10 December 2026 =
 * Hourly background scans (WP-Cron): the full check — including the separate-connection roster diff — now re-runs every hour in the background, so a hidden administrator planted silently (direct database insert, recreating trigger, account hidden after creation) is caught without anyone opening the audit page.
 * Instant email on NEW critical findings: each critical finding is fingerprinted; when a scan surfaces a finding that was not in the previously recorded set, one email goes to the alert recipient immediately, listing the new findings in plain language. No repeats for the same finding, no email when findings only disappear — and if a finding disappears and returns, it alerts again. Every alert email sent is written to the event log.
@@ -105,6 +109,9 @@ No. There are no external network calls, no tracking, and no data leaves your si
 * Initial release: raw-database admin roster with hidden-admin detection, direct capability grant detection, December 2026 IOC scan (mu-plugin pattern, fake "WP Object Cache Extension" plugin, 8 vulnerable ExtendThemes plugins), registration/option risk audit, hidden active-plugin detection, drop-in and application-password audits, multisite super-admin listing, new-admin email alerts with event log, and the Users → Admin Audit page.
 
 == Upgrade Notice ==
+
+= 1.2.1 =
+Background scans now also email you when a new administrator account appears between scans (e.g. planted directly in the database), and alert state is only recorded after the alert email actually sends — a failed send is logged and retried on the next scan instead of being silently marked as alerted.
 
 = 1.2.0 =
 Adds hourly background scans with instant, fingerprint-deduped email alerts for new critical findings (including silently planted hidden admins), background-scan status on the audit page, and cron cleanup on deactivation/uninstall.
