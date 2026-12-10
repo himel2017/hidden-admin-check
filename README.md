@@ -4,8 +4,9 @@
 
 A free, GPL WordPress plugin that audits your site for hidden administrator
 accounts, rogue must-use plugins and the other persistence tricks attackers
-use to keep control of a hacked site — then alerts you the moment a new
-administrator appears.
+use to keep control of a hacked site — alerts you the moment a new
+administrator appears, and re-checks every hour in the background so a
+silently planted admin is emailed to you the moment it is found.
 
 **Detection and alerting only.** It never deletes a user, never deletes a
 file, and never changes a role. A human reviews the findings and decides.
@@ -130,9 +131,20 @@ incident.
 
 ### Alerting
 - On **new administrator registration**, **promotion to administrator**, or
-  an account being **added to a site as administrator**: an email alert to
-  the site admin (recipient configurable), a persistent dashboard warning,
-  and an entry in a capped event log (newest 50).
+  an account being **added to a site as administrator**: an instant email
+  alert to the site admin (recipient configurable), a persistent dashboard
+  warning, and an entry in a capped event log (newest 50).
+- **Hourly background scans (v1.2)** — account hooks only fire when an
+  admin is created *through WordPress*. A hidden admin planted directly in
+  the database, re-created by a trigger, or hidden after creation fires
+  none of them. So every hour a WP-Cron run forces a fresh full scan —
+  roster diff included — and emails the owner **the moment a new critical
+  finding appears**. Findings are fingerprinted (a hash of the finding
+  set): one email per new problem, never a repeat for the same finding,
+  no email when findings merely disappear — and if a problem disappears
+  and comes back, it alerts again. Every alert email sent is recorded in
+  the event log. The audit page shows when the last background scan ran
+  and when the next is due.
 - **Password resets and password changes** on administrator accounts are
   logged as info events in the same log.
 - A site-wide admin notice appears **only** when critical findings exist
@@ -208,6 +220,13 @@ key you configure matches.
   callback-origin checks) and ships `standalone-check.php` for
   out-of-band verification, but no in-WordPress tool can fully audit the
   platform it stands on. **No alert ≠ clean.** Verify with the SQL above.
+- **The hourly scan is not real-time monitoring.** WP-Cron only runs when
+  the site receives traffic (or when a real server cron calls
+  wp-cron.php), and WordPress mail itself can be intercepted by code
+  already inside the site — `pre_wp_mail` is one of the hooks this plugin
+  inspects for exactly that reason. For a check that depends on neither
+  WordPress nor its mail, run `standalone-check.php` from your server
+  cron. **No email ≠ clean**, either.
 - This is a **detection aid for account and persistence anomalies**, not a
   full security suite and not a malware scanner for arbitrary code. It
   detects *known hiding techniques and anomalies* — a novel technique it

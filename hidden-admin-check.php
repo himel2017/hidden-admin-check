@@ -3,7 +3,7 @@
  * Plugin Name:       Hidden Admin Check
  * Plugin URI:        https://github.com/himel2017/hidden-admin-check
  * Description:       Detects hidden administrator accounts, rogue must-use plugins and other signs of the December 2026 ExtendThemes notification-feed compromise. Audit and alerting only — it never deletes users or files automatically.
- * Version:           1.1.0
+ * Version:           1.2.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Md Rashedul Islam Siraji
@@ -25,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'HAD_VERSION', '1.1.0' );
+define( 'HAD_VERSION', '1.2.0' );
 define( 'HAD_PLUGIN_FILE', __FILE__ );
 
 /**
@@ -130,6 +130,45 @@ final class Hidden_Admin_Detector {
 
 		// "Mark reviewed" action on the audit page.
 		add_action( 'admin_post_had_mark_reviewed', array( __CLASS__, 'handle_mark_reviewed' ) );
+
+		// Scheduled background scan (v1.2): an hourly roster diff that
+		// emails the owner the moment NEW critical findings appear —
+		// including admins planted silently, who never fire the
+		// user_register / set_user_role hooks above.
+		add_filter( 'cron_schedules', array( __CLASS__, 'add_cron_schedules' ) );
+		add_action( 'had_scheduled_scan', array( __CLASS__, 'run_scheduled_scan' ) );
+
+		// Self-heal: sites updating from <=1.1.0 never re-run the
+		// activation hook, so make sure the hourly event exists.
+		if ( ! wp_next_scheduled( 'had_scheduled_scan' ) ) {
+			wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', 'had_scheduled_scan' );
+		}
+	}
+
+	/**
+	 * Make sure an 'hourly' interval exists for the background scan.
+	 * (Core ships one; this is a defensive no-op if it is filtered out.)
+	 *
+	 * @param array<string,array<string,mixed>> $schedules Registered schedules.
+	 * @return array<string,array<string,mixed>>
+	 */
+	public static function add_cron_schedules( $schedules ) {
+		if ( ! isset( $schedules['hourly'] ) ) {
+			$schedules['hourly'] = array(
+				'interval' => HOUR_IN_SECONDS,
+				'display'  => __( 'Once Hourly', 'hidden-admin-check' ),
+			);
+		}
+		return $schedules;
+	}
+
+	/**
+	 * Schedule the hourly background scan if it is not scheduled yet.
+	 */
+	private static function schedule_scan() {
+		if ( ! wp_next_scheduled( 'had_scheduled_scan' ) ) {
+			wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', 'had_scheduled_scan' );
+		}
 	}
 
 	/**
@@ -146,16 +185,41 @@ final class Hidden_Admin_Detector {
 		if ( false === get_option( 'had_event_log', false ) ) {
 			add_option( 'had_event_log', array() );
 		}
+		if ( false === get_option( 'had_critical_fingerprint', false ) ) {
+			add_option( 'had_critical_fingerprint', '' ); // Hash of the last recorded critical-findings set.
+		}
+		if ( false === get_option( 'had_critical_keys', false ) ) {
+			add_option( 'had_critical_keys', array() ); // Keys already recorded/alerted.
+		}
+		if ( false === get_option( 'had_last_scheduled_scan', false ) ) {
+			add_option( 'had_last_scheduled_scan', 0 );
+		}
+		self::schedule_scan();
+	}
+
+	/**
+	 * Plugin deactivation: stop the hourly background scan.
+	 */
+	public static function deactivate() {
+		$timestamp = wp_next_scheduled( 'had_scheduled_scan' );
+		if ( $timestamp ) {
+			wp_unschedule_event( $timestamp, 'had_scheduled_scan' );
+		}
+		wp_clear_scheduled_hook( 'had_scheduled_scan' );
 	}
 
 	/**
 	 * Uninstall cleanup: remove every option this plugin owns.
 	 */
 	public static function uninstall() {
+		wp_clear_scheduled_hook( 'had_scheduled_scan' );
 		delete_option( 'had_alerts_enabled' );
 		delete_option( 'had_alert_email' );
 		delete_option( 'had_event_log' );
 		delete_option( 'had_unreviewed_alert' );
+		delete_option( 'had_critical_fingerprint' );
+		delete_option( 'had_critical_keys' );
+		delete_option( 'had_last_scheduled_scan' );
 		delete_transient( 'had_last_scan' );
 		if ( is_multisite() ) {
 			delete_site_option( 'had_event_log' );
@@ -1676,7 +1740,205 @@ final class Hidden_Admin_Detector {
 		$scan['status'] = $critical > 0 ? 'critical' : ( $warnings > 0 ? 'warnings' : 'ok' );
 
 		set_transient( 'had_last_scan', $scan, 30 * MINUTE_IN_SECONDS );
+
+		// v1.2: instant owner alert. This runs only on a FRESH scan
+		// (never on a cache read): if the critical-findings set contains
+		// anything not previously recorded, email the owner right now.
+		self::maybe_alert_new_criticals( $scan );
+
 		return $scan;
+	}
+
+	/* ---------------------------------------------------------------------
+	 * Scheduled background scan + instant critical-findings alerts (v1.2)
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * WP-Cron handler: the hourly background scan.
+	 *
+	 * Forces a completely fresh scan — the point of the hourly run is to
+	 * diff reality against what was true an hour ago, not to re-read the
+	 * 30-minute display cache — and refreshes the cached scan, so the
+	 * site-wide critical notice and the audit page always reflect the
+	 * latest background result. Any NEW critical findings trigger an
+	 * instant owner email via maybe_alert_new_criticals() inside
+	 * run_scan().
+	 */
+	public static function run_scheduled_scan() {
+		self::run_scan( true );
+		update_option( 'had_last_scheduled_scan', time() );
+	}
+
+	/**
+	 * The critical findings of a scan as a stable key => plain-language
+	 * line map. Keys identify a finding across scans (user ID + login for
+	 * admins, file name for files, object name for database objects), so
+	 * the same finding always produces the same key.
+	 *
+	 * @param array<string,mixed> $scan A scan result from run_scan().
+	 * @return array<string,string>
+	 */
+	private static function critical_finding_items( $scan ) {
+		$items = array();
+
+		foreach ( $scan['hidden_admins'] as $id => $admin ) {
+			$items[ 'hidden_admin:' . (int) $id . ':' . $admin['login'] ] = sprintf(
+				/* translators: 1: username, 2: user ID, 3: email address. */
+				__( 'Hidden administrator: "%1$s" (ID %2$d, %3$s) exists in the database but is missing from the normal user list.', 'hidden-admin-check' ),
+				$admin['login'],
+				(int) $id,
+				$admin['email']
+			);
+		}
+		foreach ( $scan['ioc_mu_hits'] as $hit ) {
+			$items[ 'ioc_mu:' . $hit['file'] ] = sprintf(
+				/* translators: %s: file name. */
+				__( 'Must-use plugin file matching the December 2026 attack pattern: %s', 'hidden-admin-check' ),
+				$hit['file']
+			);
+		}
+		foreach ( $scan['db_persistence']['items'] as $item ) {
+			$items[ 'db_persistence:' . $item['kind'] . ':' . $item['name'] ] = sprintf(
+				/* translators: 1: object type, 2: object name, 3: detail. */
+				__( 'Database %1$s "%2$s" touches the user tables (%3$s) — it can re-create a rogue admin after you delete one.', 'hidden-admin-check' ),
+				$item['kind'],
+				$item['name'],
+				$item['detail']
+			);
+		}
+		foreach ( $scan['callback_origins']['flagged'] as $item ) {
+			$items[ 'callback:' . $item['hook'] . ':' . $item['callback'] . ':' . $item['file'] ] = sprintf(
+				/* translators: 1: hook name, 2: source file, 3: zone. */
+				__( 'A callback on the %1$s hook lives in %2$s (%3$s zone) — code there can hide users, grant capabilities or intercept mail.', 'hidden-admin-check' ),
+				$item['hook'],
+				'' !== $item['file'] ? $item['file'] : __( 'an unidentifiable location', 'hidden-admin-check' ),
+				$item['zone']
+			);
+		}
+		foreach ( $scan['fake_plugins'] as $fake ) {
+			$items[ 'fake_plugin:' . $fake['file'] ] = sprintf(
+				/* translators: %s: plugin file. */
+				__( 'A plugin calling itself "WP Object Cache Extension" is installed (%s) — that name belongs to the December 2026 attack.', 'hidden-admin-check' ),
+				$fake['file']
+			);
+		}
+		foreach ( $scan['active_issues'] as $issue ) {
+			$items[ 'active_issue:' . $issue['file'] ] = sprintf(
+				/* translators: 1: plugin file, 2: problem description. */
+				__( 'Active-plugin inconsistency: %1$s — %2$s', 'hidden-admin-check' ),
+				$issue['file'],
+				$issue['problem']
+			);
+		}
+		foreach ( $scan['power_holders'] as $holder ) {
+			if ( 'critical' !== $holder['severity'] ) {
+				continue;
+			}
+			$cap_names = implode( ',', array_keys( $holder['caps'] ) );
+			$items[ 'power_holder:' . (int) $holder['id'] . ':' . $cap_names ] = sprintf(
+				/* translators: 1: username, 2: user ID, 3: capability list. */
+				__( 'Account "%1$s" (ID %2$d) holds site-takeover capabilities (%3$s) without the Administrator role.', 'hidden-admin-check' ),
+				$holder['login'],
+				(int) $holder['id'],
+				$cap_names
+			);
+		}
+		if ( $scan['salts']['default_or_empty'] ) {
+			$items['salts:default_or_empty'] = sprintf(
+				/* translators: %s: comma-separated constant names. */
+				__( 'wp-config.php security keys/salts are default or empty (%s) — login cookies can be forged.', 'hidden-admin-check' ),
+				implode( ', ', $scan['salts']['default_or_empty'] )
+			);
+		}
+		if ( $scan['settings']['users_can_register'] && 'administrator' === $scan['settings']['default_role'] ) {
+			$items['setting:registration_open_admin_default'] = __( 'Registration is open AND new users become administrators by default — anyone on the internet can register and own this site.', 'hidden-admin-check' );
+		}
+
+		return $items;
+	}
+
+	/**
+	 * Fingerprint (hash) of a set of critical-finding keys.
+	 *
+	 * @param string[] $keys Finding keys.
+	 * @return string SHA-256 hex hash.
+	 */
+	private static function critical_fingerprint( $keys ) {
+		$sorted = $keys;
+		sort( $sorted );
+		return hash( 'sha256', implode( "\n", $sorted ) );
+	}
+
+	/**
+	 * Instant owner alert for NEW critical findings.
+	 *
+	 * Compares the scan's critical-findings fingerprint with the stored
+	 * one. When it differs AND at least one finding key was never
+	 * recorded before, ONE email goes to the alert recipient immediately
+	 * and the send is written to the event log. The stored fingerprint
+	 * and key set are updated on every fresh scan — including when
+	 * findings only disappeared — so a finding that goes away and comes
+	 * back is NEW again and re-alerts, while a finding that simply stays
+	 * put never emails twice.
+	 *
+	 * @param array<string,mixed> $scan A fresh scan result from run_scan().
+	 */
+	private static function maybe_alert_new_criticals( $scan ) {
+		$items = self::critical_finding_items( $scan );
+		$keys  = array_keys( $items );
+
+		$fingerprint        = self::critical_fingerprint( $keys );
+		$stored_fingerprint = (string) get_option( 'had_critical_fingerprint', '' );
+		if ( $fingerprint === $stored_fingerprint ) {
+			return; // Nothing changed since the last recorded scan.
+		}
+
+		$recorded_keys = get_option( 'had_critical_keys', array() );
+		if ( ! is_array( $recorded_keys ) ) {
+			$recorded_keys = array();
+		}
+		$new_keys = array_values( array_diff( $keys, $recorded_keys ) );
+
+		// Always record the current state, even when nothing is new:
+		// a disappeared finding is forgotten, so its return re-alerts.
+		update_option( 'had_critical_fingerprint', $fingerprint );
+		update_option( 'had_critical_keys', $keys );
+
+		if ( ! $new_keys ) {
+			return; // Findings only disappeared — never email about that.
+		}
+
+		$has_hidden_admin = false;
+		$lines            = array();
+		foreach ( $new_keys as $key ) {
+			if ( 0 === strpos( $key, 'hidden_admin:' ) ) {
+				$has_hidden_admin = true;
+			}
+			$lines[] = '- ' . $items[ $key ];
+		}
+
+		$subject_suffix = $has_hidden_admin
+			? __( 'CRITICAL — hidden administrator detected', 'hidden-admin-check' )
+			: __( 'CRITICAL — new critical security finding', 'hidden-admin-check' );
+
+		$message = __( 'Hidden Admin Check just detected NEW critical problems on your site — findings that were not there at the previous scan:', 'hidden-admin-check' ) . "\n\n" .
+			implode( "\n", $lines ) . "\n\n" .
+			__( 'Treat this as a possible compromise. Review the audit page now and follow the playbook there before deleting anything.', 'hidden-admin-check' ) . "\n\n" .
+			__( 'Honest limit: this email is sent by WordPress itself, and an attacker who is already inside your site can interfere with WordPress mail. That is why the plugin also ships standalone-check.php, which verifies your site without loading WordPress. Never treat "no email arrived" as proof that a site is clean.', 'hidden-admin-check' );
+
+		$sent = self::send_alert( $subject_suffix, $message );
+		if ( $sent ) {
+			self::log_event(
+				'critical_alert',
+				sprintf(
+					/* translators: 1: recipient email, 2: new findings count, 3: total critical findings count. */
+					__( 'Instant alert email sent to %1$s: %2$d new critical finding(s) detected (%3$d critical in total).', 'hidden-admin-check' ),
+					self::alert_recipient(),
+					count( $new_keys ),
+					count( $keys )
+				)
+			);
+		}
 	}
 
 	/* ---------------------------------------------------------------------
@@ -1712,14 +1974,15 @@ final class Hidden_Admin_Detector {
 	 *
 	 * @param string $subject_suffix Short event label.
 	 * @param string $message        Details.
+	 * @return bool True when the mail was handed to wp_mail().
 	 */
 	private static function send_alert( $subject_suffix, $message ) {
 		if ( ! get_option( 'had_alerts_enabled', 1 ) ) {
-			return;
+			return false;
 		}
 		$recipient = self::alert_recipient();
 		if ( '' === $recipient || ! is_email( $recipient ) || ! function_exists( 'wp_mail' ) ) {
-			return;
+			return false;
 		}
 		$site = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
 		/* translators: 1: site name, 2: event label. */
@@ -1728,7 +1991,7 @@ final class Hidden_Admin_Detector {
 			__( 'Review it here:', 'hidden-admin-check' ) . ' ' .
 			admin_url( 'users.php?page=hidden-admin-check' ) . "\n\n" .
 			__( 'This alert was sent by the Hidden Admin Check plugin. It never deletes users or files automatically — a human should review this event.', 'hidden-admin-check' );
-		wp_mail( $recipient, $subject, $body );
+		return (bool) wp_mail( $recipient, $subject, $body );
 	}
 
 	/**
@@ -1979,6 +2242,24 @@ final class Hidden_Admin_Detector {
 				self::format_time( (int) $scan['time'] )
 			)
 		) . '</p>';
+
+		// Background-scan transparency (v1.2): when the hourly scan last
+		// ran, when it runs next, where the roster came from — and the
+		// honest WP-Cron caveat, stated rather than hidden.
+		$last_bg = (int) get_option( 'had_last_scheduled_scan', 0 );
+		$next_bg = function_exists( 'wp_next_scheduled' ) ? (int) wp_next_scheduled( 'had_scheduled_scan' ) : 0;
+		echo '<p>' . esc_html(
+			sprintf(
+				/* translators: 1: last background scan time, 2: next scheduled scan time, 3: roster source. */
+				__( 'Last background scan: %1$s · Next scheduled: %2$s · Roster source: %3$s', 'hidden-admin-check' ),
+				$last_bg ? self::format_time( $last_bg ) : __( 'not run yet', 'hidden-admin-check' ),
+				$next_bg ? self::format_time( $next_bg ) : '—',
+				'mysqli' === $scan['roster_source']
+					? __( 'separate mysqli connection', 'hidden-admin-check' )
+					: __( '$wpdb fallback', 'hidden-admin-check' )
+			)
+		) . '</p>';
+		echo '<p class="description" style="max-width:820px;">' . esc_html__( 'Background scans run hourly via WP-Cron and email the alert recipient the moment a NEW critical finding appears — for example a hidden administrator planted directly in the database, who never triggers the new-account hooks. WP-Cron only runs when the site receives traffic (or when a real server cron calls wp-cron.php), so this is not a real-time monitor: on a site with little or no traffic, also run standalone-check.php from your server cron for a check that does not depend on WordPress at all.', 'hidden-admin-check' ) . '</p>';
 
 		// --- Section: Roster integrity -------------------------------------
 		echo '<h2>' . esc_html__( 'Roster integrity', 'hidden-admin-check' ) . '</h2>';
@@ -2296,7 +2577,7 @@ final class Hidden_Admin_Detector {
 		echo '<form method="post" action="options.php">';
 		settings_fields( 'had_settings' );
 		echo '<table class="form-table"><tbody>';
-		echo '<tr><th scope="row">' . esc_html__( 'Email alerts', 'hidden-admin-check' ) . '</th><td><label><input type="checkbox" name="had_alerts_enabled" value="1" ' . checked( 1, (int) get_option( 'had_alerts_enabled', 1 ), false ) . ' /> ' . esc_html__( 'Email me when a new administrator appears or an account is promoted', 'hidden-admin-check' ) . '</label></td></tr>';
+		echo '<tr><th scope="row">' . esc_html__( 'Email alerts', 'hidden-admin-check' ) . '</th><td><label><input type="checkbox" name="had_alerts_enabled" value="1" ' . checked( 1, (int) get_option( 'had_alerts_enabled', 1 ), false ) . ' /> ' . esc_html__( 'Email me when a new administrator appears, an account is promoted, or a background scan finds a new critical problem', 'hidden-admin-check' ) . '</label></td></tr>';
 		echo '<tr><th scope="row">' . esc_html__( 'Alert recipient', 'hidden-admin-check' ) . '</th><td><input type="email" class="regular-text" name="had_alert_email" value="' . esc_attr( (string) get_option( 'had_alert_email', '' ) ) . '" placeholder="' . esc_attr( (string) get_option( 'admin_email' ) ) . '" /><p class="description">' . esc_html__( 'Leave empty to use the site admin email.', 'hidden-admin-check' ) . '</p></td></tr>';
 		echo '</tbody></table>';
 		submit_button();
@@ -2321,4 +2602,5 @@ final class Hidden_Admin_Detector {
 Hidden_Admin_Detector::init();
 
 register_activation_hook( HAD_PLUGIN_FILE, array( 'Hidden_Admin_Detector', 'activate' ) );
+register_deactivation_hook( HAD_PLUGIN_FILE, array( 'Hidden_Admin_Detector', 'deactivate' ) );
 register_uninstall_hook( HAD_PLUGIN_FILE, array( 'Hidden_Admin_Detector', 'uninstall' ) );

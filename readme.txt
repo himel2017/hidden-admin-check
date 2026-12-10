@@ -4,11 +4,11 @@ Tags: security, admin, audit, users, malware scanner
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.1.0
+Stable tag: 1.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Detects hidden administrator accounts, rogue must-use plugins and backdoor settings — and alerts you the moment a new admin appears.
+Detects hidden administrator accounts, rogue must-use plugins and backdoor settings — alerts you the moment a new admin appears, and runs hourly background scans that email you the instant a hidden admin is found.
 
 == Description ==
 
@@ -35,7 +35,12 @@ Hidden Admin Check reads the database **directly** — over a separate connectio
 * **Drop-ins and application passwords** — listed with dates; recent admin app passwords flagged, because they survive password changes.
 * **Multisite super admins** — the full `site_admins` list beside the roster.
 
-**Alerting:** when an administrator account is created, promoted, or added to a site, you get an email alert, a persistent dashboard warning, and an entry in the event log. Admin password resets and changes are logged too.
+**Alerting — two layers, so silently planted admins are caught too:**
+
+* **Instant event alerts:** when an administrator account is created, promoted, or added to a site, you get an email alert the moment it happens, plus a persistent dashboard warning and an entry in the event log. Admin password resets and changes are logged too.
+* **Hourly background scans:** every hour the plugin re-runs its full check in the background (WP-Cron) — including the database roster diff — and emails you **the moment a hidden administrator or any other new critical finding appears**, even one planted silently (direct database insert, a recreating trigger, an account hidden after creation) that never triggers the account hooks. Each finding is fingerprinted, so you are emailed once per new problem — never spammed with repeats for the same finding — and if a problem disappears and comes back, you are alerted again.
+
+Honest limit, stated plainly: WP-Cron runs when your site gets traffic (or when a real server cron calls it), so the background scan is hourly, not real-time — and an attacker already inside a site can interfere with WordPress mail. That is why the plugin also ships `standalone-check.php`, which verifies the roster without loading WordPress at all. No alert is never proof of a clean site.
 
 **Detection and alerting only.** The plugin never deletes users or files automatically. It makes **no external network calls** — every check runs locally on your own site.
 
@@ -59,7 +64,7 @@ Yes — and you should on a site you suspect is compromised. Any plugin runs ins
 
 = Will it slow down my site? =
 
-No. Scans run on the audit page (results cached for 30 minutes) and a handful of hooks watch for account events. There are no background scans and no external requests.
+No. Scans run on the audit page (results cached for 30 minutes), a handful of hooks watch for account events, and one background scan runs per hour via WP-Cron — the same cost as loading the audit page once an hour. There are no external requests. Note that WP-Cron fires when the site receives traffic (or via a real server cron), so on a zero-traffic site the hourly scan runs when the next visit arrives; the audit page shows when the last background scan ran and when the next one is due.
 
 = Does it remove the hidden admin for me? =
 
@@ -79,6 +84,12 @@ No. There are no external network calls, no tracking, and no data leaves your si
 
 == Changelog ==
 
+= 1.2.0 — 10 December 2026 =
+* Hourly background scans (WP-Cron): the full check — including the separate-connection roster diff — now re-runs every hour in the background, so a hidden administrator planted silently (direct database insert, recreating trigger, account hidden after creation) is caught without anyone opening the audit page.
+* Instant email on NEW critical findings: each critical finding is fingerprinted; when a scan surfaces a finding that was not in the previously recorded set, one email goes to the alert recipient immediately, listing the new findings in plain language. No repeats for the same finding, no email when findings only disappear — and if a finding disappears and returns, it alerts again. Every alert email sent is written to the event log.
+* The background scan refreshes the cached results, so the site-wide critical notice and the audit page reflect the latest background scan. The audit page now shows the last background scan time, the next scheduled run, and the roster source, with an honest note that WP-Cron is traffic-driven (not real-time).
+* Deactivation now clears the scheduled scan; uninstall removes it and the new options. Sites updating from 1.1.x get the hourly schedule automatically.
+
 = 1.1.0 — 10 December 2026 =
 * Truly raw roster: the admin roster and counts now come from a separate mysqli connection opened from the wp-config.php DB constants, so a substituted $wpdb (malicious db.php drop-in) cannot filter them; $wpdb fallback retained and the audit page states which source was used. Flags a substituted $wpdb class and unrecognised db.php / object-cache.php drop-ins (known-good: Query Monitor, HyperDB, LudicrousDB).
 * Database persistence scan: SHOW TRIGGERS plus information_schema events and routines referencing the users/usermeta tables; reports "could not check" when privileges are insufficient — never claims clean.
@@ -94,6 +105,9 @@ No. There are no external network calls, no tracking, and no data leaves your si
 * Initial release: raw-database admin roster with hidden-admin detection, direct capability grant detection, December 2026 IOC scan (mu-plugin pattern, fake "WP Object Cache Extension" plugin, 8 vulnerable ExtendThemes plugins), registration/option risk audit, hidden active-plugin detection, drop-in and application-password audits, multisite super-admin listing, new-admin email alerts with event log, and the Users → Admin Audit page.
 
 == Upgrade Notice ==
+
+= 1.2.0 =
+Adds hourly background scans with instant, fingerprint-deduped email alerts for new critical findings (including silently planted hidden admins), background-scan status on the audit page, and cron cleanup on deactivation/uninstall.
 
 = 1.1.0 =
 Adds a separate-connection raw roster, database trigger/event/routine scan, filter callback-origin inspection, stored payload scan, salts audit, admin session inventory, wider power-holder coverage and a standalone verification script.

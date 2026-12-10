@@ -2,6 +2,54 @@
 
 All notable changes to Hidden Admin Check.
 
+## [1.2.0] — 2026-12-10
+
+Same rules as v1: detection, audit and alerting only — never auto-deletes,
+zero external calls, manage_options-only UI. What changes is *when* the
+plugin looks: v1.0/v1.1 waited for account hooks or for a human to open
+the audit page. A silently planted admin fires neither. v1.2 closes that
+gap.
+
+### Scheduled background scan
+- On activation the plugin schedules a WP-Cron event
+  (`had_scheduled_scan`) **every hour**. Each run forces a completely
+  fresh full scan — roster diff over the separate mysqli connection plus
+  every other critical check — bypassing the 30-minute display cache,
+  then refreshes that cache so the site-wide critical notice and the
+  audit page always show the latest background result.
+- Deactivation clears the event; uninstall clears it too and removes the
+  new options. Sites updating from ≤1.1.0 never re-run the activation
+  hook, so `init()` self-heals the schedule if it is missing.
+
+### Instant owner email on NEW critical findings
+- Every critical finding gets a stable key (hidden admin ID + login,
+  IOC mu-plugin file, database trigger/event/routine name, flagged
+  callback, fake plugin file, active-plugin inconsistency, critical
+  power holder, default/empty salts, open-registration-to-admin). The
+  key set is hashed (SHA-256) into a stored **fingerprint**.
+- When a fresh scan's fingerprint differs from the stored one **and**
+  contains finding keys never recorded before, **one** email goes to
+  the alert recipient immediately — subject
+  "[Site] Hidden Admin Check: CRITICAL — hidden administrator detected"
+  when a hidden admin is among the new findings — listing the new
+  findings in plain language with a link to the audit page.
+- The stored fingerprint/key set is updated on every fresh scan,
+  including when findings only *disappeared*: no email for disappearances,
+  no repeats for a finding that stays put, and a finding that disappears
+  and returns is new again and re-alerts.
+- Each alert email actually sent is written to the event log (recipient,
+  new-findings count, total critical count). The mail body carries the
+  honest limit: an attacker already inside can interfere with WordPress
+  mail — `pre_wp_mail` is literally one of the hooks the callback-origin
+  scan inspects — which is why `standalone-check.php` exists.
+
+### Audit-page transparency
+- The audit page now shows **Last background scan · Next scheduled ·
+  Roster source**, plus a plain note that WP-Cron only runs when the
+  site gets traffic (or a real server cron calls wp-cron.php): the
+  hourly scan is not real-time monitoring, and on a zero-traffic site
+  the owner should also run `standalone-check.php` from a server cron.
+
 ## [1.1.0] — 2026-12-10
 
 Same rules as v1: detection, audit and alerting only — never auto-deletes,
