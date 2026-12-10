@@ -1,6 +1,67 @@
 # Changelog
 
-All notable changes to Hidden Admin Detector.
+All notable changes to Hidden Admin Check.
+
+## [1.1.0] — 2026-12-10
+
+Same rules as v1: detection, audit and alerting only — never auto-deletes,
+zero external calls, manage_options-only UI.
+
+- Renamed from Hidden Admin Detector to Hidden Admin Check before first WordPress.org submission.
+
+### Truly raw roster (trust-boundary hardening)
+- The administrator roster and user counts are now read over a **separate
+  mysqli connection** opened by the plugin from the `DB_HOST` / `DB_USER` /
+  `DB_PASSWORD` / `DB_NAME` constants, so a malicious `db.php` drop-in that
+  replaces `$wpdb` with a filtering subclass cannot lie to it. Falls back to
+  the direct `$wpdb` read when mysqli is unavailable or the connection
+  fails, and the audit page **states which source was used**.
+- Database-layer check: flags `get_class( $wpdb ) !== 'wpdb'`, and
+  classifies `wp-content/db.php` / `object-cache.php` by header heuristics
+  — known-good (Query Monitor, HyperDB, LudicrousDB) vs "review".
+
+### New checks
+- **Database persistence scan** — `SHOW TRIGGERS` +
+  `information_schema.EVENTS` / `ROUTINES`: anything whose body references
+  the users or usermeta tables is critical (a trigger can re-create a rogue
+  admin after every cleanup). Guarded with try/catch and privilege-aware:
+  when it cannot run it reports "could not check", never "clean".
+- **Callback-origin inspection** — callbacks on `pre_user_query`,
+  `pre_get_users`, `user_has_cap`, `map_meta_cap`, `pre_count_users`,
+  `views_users`, `rest_user_query`, `all_plugins`, `pre_wp_mail` resolved
+  to source files via reflection; callbacks in mu-plugins, drop-ins,
+  uploads or unknown locations are HIGH findings.
+- **Stored notice-payload scan** — option/transient values scanned for
+  `<script`, `javascript:` and inline event-handler patterns (the attack
+  stored its payload in cached remote content). Option names only,
+  size-capped, the plugin's own options excluded.
+- **Salts & keys audit** — default/empty salt constants flagged; salts
+  stored in the database because the constants are missing flagged.
+- **Admin session inventory** — `session_tokens` for every administrator:
+  IP, user-agent summary, login and expiry times (the "session inspector"
+  idea, folded in as a section rather than a separate product).
+- **Wider power holders** — holders of `promote_users`, `edit_users`,
+  `install_plugins`, `edit_plugins` and `unfiltered_html` listed alongside
+  `manage_options`, each with its source (direct grant or via any role).
+
+### Standalone verification
+- New `standalone-check.php` in the plugin folder: parses wp-config.php
+  constants **without loading WordPress**, connects via mysqli, prints the
+  true admin roster + trigger check, exit code 1 on findings. CLI-first;
+  over HTTP it dies unless a configured secret key matches.
+- README.md and readme.txt gained a "Verify it yourself" section with the
+  roster SQL and the trust-boundary explanation: a plugin inside a
+  compromised WordPress can be disabled or filtered — **no alert ≠ clean**.
+
+### Corrections
+- Disclosure dates fixed everywhere: Wordfence published the ExtendThemes
+  findings on **6 December 2026** (researcher Theophile Bellintani); The
+  Hacker News article was **9 December 2026**. v1.0.0 wording blurred the
+  two.
+
+### Internal
+- Scan cache is now stamped with the plugin version, so upgrades never
+  serve a stale-format cached scan.
 
 ## [1.0.0] — 2026-12-10
 

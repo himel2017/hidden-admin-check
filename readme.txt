@@ -1,10 +1,10 @@
-=== Hidden Admin Detector ===
+=== Hidden Admin Check ===
 Contributors: siraji2017
 Tags: security, admin, audit, users, malware scanner
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -14,15 +14,20 @@ Detects hidden administrator accounts, rogue must-use plugins and backdoor setti
 
 **Finds the administrator accounts your user list can't see.**
 
-In December 2026, attackers poisoned the notification feeds of 8 popular WordPress plugins. The injected message ran JavaScript in wp-admin, created rogue administrator accounts, and planted a must-use plugin whose only job was to *hide* the second admin: it filtered the account out of user queries, decremented the displayed user count, and removed the account from security plugins' admin lists. If your only view of "who is an admin here?" is the normal Users screen, that attack is invisible.
+In December 2026, attackers poisoned the notification feeds of 8 popular WordPress plugins (Wordfence published the research on 6 December 2026; The Hacker News reported it on 9 December 2026). The injected message ran JavaScript in wp-admin, created rogue administrator accounts, and planted a must-use plugin whose only job was to *hide* the second admin: it filtered the account out of user queries, decremented the displayed user count, and removed the account from security plugins' admin lists. If your only view of "who is an admin here?" is the normal Users screen, that attack is invisible.
 
-Hidden Admin Detector reads the database **directly**, bypassing the filters malware uses to hide accounts, and compares the truth against what WordPress displays.
+Hidden Admin Check reads the database **directly** — over a separate connection it opens itself, so even a tampered database layer cannot filter it — and compares the truth against what WordPress displays.
 
 **What it checks:**
 
 * **Hidden admins** — administrators present in the database but missing from the standard user list (critical).
 * **User-count mismatches** — displayed counts vs raw database counts.
-* **Direct capability grants** — accounts holding `manage_options` without the Administrator role, whose role label can look harmless (critical).
+* **Power holders** — accounts holding `manage_options`, `promote_users`, `edit_users`, `install_plugins`, `edit_plugins` or `unfiltered_html` without the Administrator role — directly granted or via a custom role — whose role label can look harmless (critical).
+* **Database persistence** — triggers, scheduled events and stored routines that touch the users/usermeta tables and could re-create a rogue admin after cleanup (critical; if privileges don't allow the check, it says "could not check" instead of claiming clean).
+* **Filter callback origins** — callbacks on the user/capability/mail hooks resolved to their source files; any living in mu-plugins, drop-ins, uploads or unknown locations are HIGH findings.
+* **Stored payload scan** — option/transient values containing `<script`, `javascript:` or inline event handlers (option names only).
+* **Salts & keys** — default/empty wp-config salts flagged, plus salts stored in the database because the constants are missing.
+* **Admin sessions** — every live administrator session with IP, device and login/expiry times.
 * **The attack's fingerprints** — mu-plugin files matching the December 2026 pattern (`class-wp-query-filter-*`, `wp-session-handler-*`, `class-wp-cache-*`, `wp-core-utils-*`), the fake "WP Object Cache Extension" plugin, and the 8 affected ExtendThemes plugins at vulnerable versions.
 * **Registration backdoors** — open registration with the default role set to Administrator (critical).
 * **Key option changes** — admin email, pending admin-email changes, siteurl/home values.
@@ -38,7 +43,7 @@ Find everything under **Users → Admin Audit**, with a clear OK / warnings / CR
 
 == Installation ==
 
-1. Upload the `hidden-admin-detector` folder to `/wp-content/plugins/`, or install the zip via Plugins → Add New → Upload.
+1. Upload the `hidden-admin-check` folder to `/wp-content/plugins/`, or install the zip via Plugins → Add New → Upload.
 2. Activate the plugin.
 3. Go to **Users → Admin Audit** and run your first scan.
 
@@ -46,7 +51,11 @@ Find everything under **Users → Admin Audit**, with a clear OK / warnings / CR
 
 = How is this different from the normal Users screen? =
 
-The Users screen is built with `WP_User_Query`, which plugins can filter — that is exactly how the December 2026 mu-plugin hid its rogue admin. This plugin reads the users and usermeta tables directly with `$wpdb`, then compares the two lists. Anything in the database but not on screen is flagged.
+The Users screen is built with `WP_User_Query`, which plugins can filter — that is exactly how the December 2026 mu-plugin hid its rogue admin. This plugin reads the users and usermeta tables directly — over a separate mysqli connection it opens itself from your wp-config.php credentials, so a malicious `db.php` drop-in that replaces `$wpdb` cannot filter the answer — then compares the two lists. Anything in the database but not on screen is flagged. The audit page states which connection source was used.
+
+= Can I verify the result without trusting the plugin? =
+
+Yes — and you should on a site you suspect is compromised. Any plugin runs inside the WordPress it audits, so attacker code can in principle blind it: no alert is never proof of a clean site. Run this SQL in phpMyAdmin (adjust the `wp_` prefix if needed): `SELECT u.ID, u.user_login, u.user_email FROM wp_users u INNER JOIN wp_usermeta m ON m.user_id = u.ID AND m.meta_key = 'wp_capabilities' WHERE m.meta_value LIKE '%administrator%';` — and `SHOW TRIGGERS;` for database-level persistence. The plugin also ships `standalone-check.php`, which prints the same roster without loading WordPress at all (command line: `php standalone-check.php`).
 
 = Will it slow down my site? =
 
@@ -70,10 +79,24 @@ No. There are no external network calls, no tracking, and no data leaves your si
 
 == Changelog ==
 
+= 1.1.0 — 10 December 2026 =
+* Truly raw roster: the admin roster and counts now come from a separate mysqli connection opened from the wp-config.php DB constants, so a substituted $wpdb (malicious db.php drop-in) cannot filter them; $wpdb fallback retained and the audit page states which source was used. Flags a substituted $wpdb class and unrecognised db.php / object-cache.php drop-ins (known-good: Query Monitor, HyperDB, LudicrousDB).
+* Database persistence scan: SHOW TRIGGERS plus information_schema events and routines referencing the users/usermeta tables; reports "could not check" when privileges are insufficient — never claims clean.
+* Callback-origin inspection: callbacks on pre_user_query, pre_get_users, user_has_cap, map_meta_cap, pre_count_users, views_users, rest_user_query, all_plugins and pre_wp_mail resolved to source files; mu-plugin, drop-in, uploads or unknown locations are HIGH findings.
+* Stored notice-payload scan: option/transient values matching script-payload patterns, option names only, size-capped, own options excluded.
+* Salts & keys audit: default/empty salt constants flagged; database-stored salts (missing constants) flagged.
+* Admin session inventory: live administrator sessions with IP, user agent, login and expiry times.
+* Wider power holders: promote_users, edit_users, install_plugins, edit_plugins and unfiltered_html holders listed alongside manage_options, with grant source (direct or via role).
+* New standalone-check.php: verifies the roster and triggers without loading WordPress (CLI; refuses web access without a configured secret key).
+* Correction: Wordfence published the ExtendThemes findings on 6 December 2026 (researcher Theophile Bellintani); The Hacker News article followed on 9 December 2026.
+
 = 1.0.0 — 10 December 2026 =
 * Initial release: raw-database admin roster with hidden-admin detection, direct capability grant detection, December 2026 IOC scan (mu-plugin pattern, fake "WP Object Cache Extension" plugin, 8 vulnerable ExtendThemes plugins), registration/option risk audit, hidden active-plugin detection, drop-in and application-password audits, multisite super-admin listing, new-admin email alerts with event log, and the Users → Admin Audit page.
 
 == Upgrade Notice ==
+
+= 1.1.0 =
+Adds a separate-connection raw roster, database trigger/event/routine scan, filter callback-origin inspection, stored payload scan, salts audit, admin session inventory, wider power-holder coverage and a standalone verification script.
 
 = 1.0.0 =
 Initial release.

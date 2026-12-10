@@ -1,4 +1,4 @@
-# Hidden Admin Detector
+# Hidden Admin Check
 
 **Finds the administrator accounts your user list can't see.**
 
@@ -17,8 +17,9 @@ database and filesystem. Nothing is sent anywhere.
 
 ## Why this exists — the December 2026 ExtendThemes incident
 
-On 9 December 2026, The Hacker News and Wordfence disclosed that attackers
-had poisoned the remote notification feeds of 8 WordPress plugins from
+Wordfence published the research on 6 December 2026 (researcher Theophile
+Bellintani); The Hacker News reported it on 9 December 2026. Attackers had
+poisoned the remote notification feeds of 8 WordPress plugins from
 ExtendThemes (Kubio, Colibri Page Builder, Mesmerize Companion, One Page
 Express Companion, Materialis Companion, SiteLeads, iConvert Email Marketer,
 iConvert Promoter). The feed message was rendered unescaped in wp-admin, so
@@ -43,17 +44,27 @@ incident.
 ## What it checks
 
 ### Roster integrity
-- **True roster from the raw database** — administrators are read straight
-  from `$wpdb` (users + usermeta capabilities, plus multisite super admins),
-  bypassing `WP_User_Query` and the `pre_user_query` filter that malware
-  hooks to hide accounts.
+- **Truly raw roster (v1.1)** — the roster is read over a **separate mysqli
+  connection** the plugin opens itself from the `DB_*` constants in
+  wp-config.php (users + usermeta capabilities, plus multisite super
+  admins). It never passes through `$wpdb`, so a malicious `db.php` drop-in
+  that replaces `$wpdb` with a filtering subclass cannot lie to it. If
+  mysqli is unavailable it falls back to a direct `$wpdb` read — and the
+  audit page **says which source was used**. The page also flags when
+  `$wpdb` is not the real `wpdb` class, and whether `db.php` /
+  `object-cache.php` drop-ins match known-good products (Query Monitor,
+  HyperDB, LudicrousDB) by header heuristics or are unrecognised.
 - **Hidden admins** — anyone in the database roster but missing from the
   standard user list is a **critical** finding.
 - **Count comparison** — displayed user counts vs raw database counts (the
   attack decremented the displayed count).
-- **Direct capability grants** — users who hold `manage_options` through
-  direct usermeta grants *without* the Administrator role. Their role label
-  can say "Editor" while they silently have full admin power. **Critical.**
+- **Power holders (v1.1, widened)** — not just `manage_options`: every
+  holder of `promote_users`, `edit_users`, `install_plugins`,
+  `edit_plugins` or `unfiltered_html` who is *not* an administrator is
+  listed with the source of each capability (direct usermeta grant, or
+  inherited via a role — including custom roles). Their role label can say
+  "Editor" while they silently have full admin power. Site-takeover caps
+  are **critical**.
 - **Roster flags** — registration date and email for every admin, flagged
   factually: created in the last 30 days, username resembling a
   support/backup/helpdesk-style name, hidden, super admin.
@@ -69,6 +80,34 @@ incident.
   Companion ≤1.6.179, One Page Express Companion ≤1.6.55, Materialis
   Companion ≤1.3.61, SiteLeads ≤1.3.0, iConvert Email Marketer ≤1.2.1,
   iConvert Promoter ≤1.3.0), with update advice.
+
+### Deeper persistence & tampering checks (v1.1)
+- **Database persistence scan** — `SHOW TRIGGERS` plus
+  `information_schema` EVENTS and ROUTINES: any trigger, scheduled event
+  or stored routine whose body touches the users/usermeta tables is
+  **critical** (a trigger can re-create a rogue admin after every
+  cleanup). If the database user lacks the privileges to check, the page
+  says **"could not check"** — it never claims clean.
+- **Callback-origin inspection** — every callback registered on the hooks
+  that can hide users, grant capabilities or intercept mail
+  (`pre_user_query`, `pre_get_users`, `user_has_cap`, `map_meta_cap`,
+  `pre_count_users`, `views_users`, `rest_user_query`, `all_plugins`,
+  `pre_wp_mail`) is resolved to its source file via reflection. Callbacks
+  living in mu-plugins, drop-ins, the uploads folder or unidentifiable
+  locations are **HIGH findings** — something is actively filtering user
+  lists, capabilities or mail.
+- **Stored notice-payload scan** — option and transient values are scanned
+  for `<script`, `javascript:` and inline event-handler patterns; the
+  attack stored its poisoned notice in cached remote content exactly like
+  this. Only option **names** are reported, the scan is size-capped, and
+  the plugin's own options are excluded.
+- **Salts & keys audit** — flags salts/keys still set to the default
+  `put your unique phrase here` placeholder (or empty), and flags salts
+  that live in the database because the wp-config.php constants are
+  missing.
+- **Admin session inventory** — every live session of every administrator
+  (from `session_tokens`): IP address, device/browser summary, login and
+  expiry times. A session you don't recognise is an intruder in progress.
 
 ### Persistence & settings risks
 - **Registration backdoor** — `users_can_register` on with default role
@@ -103,23 +142,72 @@ incident.
 **Users → Admin Audit** (administrators only) shows a status banner
 (OK / warnings / CRITICAL) and organised sections: Roster integrity ·
 Administrator roster · Must-use plugins & drop-ins · Plugins · Settings
-risks · Application passwords · Event log — plus alert settings and a
+risks · Security keys & salts · Application passwords · Administrator
+sessions · Database persistence · Filter callback origins · Stored
+content scan · Event log — plus alert settings and a
 "what to do if compromised" playbook.
+
+## Verify it yourself (don't trust this plugin — check)
+
+This plugin runs *inside* WordPress, and that is a trust boundary you
+should understand: on a deeply compromised site, attacker code can load
+before the plugin, disable it, or filter what it sees. The separate
+mysqli roster, the `$wpdb`-class check and the callback-origin scan make
+that much harder — but **"the plugin shows no alert" is never proof of a
+clean site.**
+
+So don't take the plugin's word for it. Run this in phpMyAdmin, the
+MySQL console, or any database tool — it needs no WordPress at all
+(adjust the `wp_` prefix if yours differs):
+
+```sql
+SELECT u.ID, u.user_login, u.user_email, u.user_registered
+FROM wp_users AS u
+INNER JOIN wp_usermeta AS m
+  ON m.user_id = u.ID AND m.meta_key = 'wp_capabilities'
+WHERE m.meta_value LIKE '%administrator%';
+```
+
+Every row is an account with administrator power, whether or not it
+appears on the Users screen. Then check for database-level persistence:
+
+```sql
+SHOW TRIGGERS;
+```
+
+Any trigger on `wp_users` or `wp_usermeta` that you did not create can
+re-create a rogue account after you delete it.
+
+The plugin folder also ships **`standalone-check.php`**: a script that
+parses wp-config.php *without loading WordPress*, connects with mysqli,
+and prints this same roster plus the trigger check (exit code 1 on
+findings). Run it from the command line — `php standalone-check.php` —
+and delete it afterwards; over HTTP it refuses to run unless a secret
+key you configure matches.
 
 ## Requirements
 
 - WordPress 5.8+
 - PHP 7.4+
+- PHP mysqli extension *recommended* — it powers the separate-connection
+  roster; without it the plugin falls back to `$wpdb` and says so.
 
 ## Installation
 
 1. Download or clone this repository into
-   `wp-content/plugins/hidden-admin-detector/`.
-2. Activate **Hidden Admin Detector** in WordPress → Plugins.
+   `wp-content/plugins/hidden-admin-check/`.
+2. Activate **Hidden Admin Check** in WordPress → Plugins.
 3. Open **Users → Admin Audit** and run your first scan.
 
 ## Honest limits
 
+- **Trust boundary:** this plugin runs inside the WordPress it audits.
+  Attacker code in an mu-plugin or drop-in loads earlier and can, in
+  principle, disable or blind any plugin — including this one. v1.1
+  narrows that gap (separate database connection, database-layer and
+  callback-origin checks) and ships `standalone-check.php` for
+  out-of-band verification, but no in-WordPress tool can fully audit the
+  platform it stands on. **No alert ≠ clean.** Verify with the SQL above.
 - This is a **detection aid for account and persistence anomalies**, not a
   full security suite and not a malware scanner for arbitrary code. It
   detects *known hiding techniques and anomalies* — a novel technique it
