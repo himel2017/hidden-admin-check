@@ -52,6 +52,9 @@ The first wp.org submission (v1.2.1) failed the automated Plugin Check: mysqli i
 ## v1.2.3 — Platform minimums raised (himel's call)
 Minimums raised to WordPress 6.5 / PHP 8.0 in v1.2.3 — himel flagged that PHP 7.4 has been end-of-life since November 2022 and a December-2026 security plugin must not bless it; if an interviewer asks, the line is: "a security tool that blesses an unmaintained PHP is part of the problem."
 
+## v1.2.4 — Readme review pass
+v1.2.4 adds the conventional index.php and is a documentation-only pass: the readme was proofread end-to-end like a human reviewer would (alert-timing wording corrected, double negatives fixed) — because on WordPress.org the readme, plugin details and requirements are what the human reviewer judges first.
+
 ## Roadmap (merged verdict from the consults)
 - **Post-Hack Reset Kit is the next, separate plugin** — the response half (rotate salts, force password resets, revoke app passwords, snapshot evidence). Detector stays read-only; response actions live in their own product so the detector's safety promise never blurs.
 - **Session Inspector stays a section, not a product** — the session inventory shipped inside v1.1 as an audit-page section; it isn't deep enough to be a standalone plugin and bundling it here is where users actually look.

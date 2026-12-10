@@ -2,6 +2,10 @@
 
 All notable changes to Hidden Admin Check.
 
+## [1.2.4] — 2026-12-10
+
+Added the conventional index.php and completed a full readme review pass ahead of human review. No functional changes.
+
 ## [1.2.3] — 2026-12-10
 
 Raised minimums to WordPress 6.5 and PHP 8.0: PHP 7.4 has been end-of-life since November 2022, and a security plugin should not bless an unmaintained platform.
