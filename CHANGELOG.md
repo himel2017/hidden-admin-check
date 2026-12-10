@@ -2,6 +2,13 @@
 
 All notable changes to Hidden Admin Check.
 
+## [1.2.3] — 2026-12-10
+
+Raised minimums to WordPress 6.5 and PHP 8.0: PHP 7.4 has been end-of-life since November 2022, and a security plugin should not bless an unmaintained platform.
+
+- Plugin header, readme.txt and README now state "Requires at least: 6.5" and "Requires PHP: 8.0" (was WordPress 5.8 / PHP 7.4). "Tested up to: 7.2" unchanged.
+- Code re-verified against PHP 8.0–8.3 (lint + Plugin Check + live scan on PHP 8.3 / WordPress 7.2).
+
 ## [1.2.2] — 2026-12-10
 
 WordPress.org automated-check fixes: separate connection now a dedicated wpdb instance; standalone verifier distributed via GitHub; translator comments and ordered placeholders; removed Domain Path header.

@@ -1,10 +1,10 @@
 === Hidden Admin Check ===
 Contributors: siraji2017
 Tags: security, admin, audit, users, malware scanner
-Requires at least: 5.8
+Requires at least: 6.5
 Tested up to: 7.2
-Requires PHP: 7.4
-Stable tag: 1.2.2
+Requires PHP: 8.0
+Stable tag: 1.2.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -82,7 +82,14 @@ Yes. Super admins are included in the roster, the `site_admins` option is listed
 
 No. There are no external network calls, no tracking, and no data leaves your site. Alert emails go only to your own configured address.
 
+= Why does this plugin require PHP 8.0? =
+
+PHP 7.4 has received no security updates since November 2022, so this plugin requires PHP 8.0 or newer rather than pretend an unmaintained PHP is a safe place to run a security tool.
+
 == Changelog ==
+
+= 1.2.3 — 10 December 2026 =
+* Raised minimums to WordPress 6.5 and PHP 8.0: PHP 7.4 has been end-of-life since November 2022, and a security plugin should not bless an unmaintained platform.
 
 = 1.2.2 — 10 December 2026 =
 * WordPress.org automated-check fixes: the separate connection is now a dedicated wpdb instance instead of a direct mysqli connection (the hiding technique works through the user-query/count filters, which raw SQL on any wpdb instance never passes through, so the protection is unchanged); the standalone verifier is now distributed via the plugin's GitHub repository instead of the WordPress.org zip, with the audit page linking to it; translator comments and ordered placeholders corrected; removed the Domain Path header.
@@ -112,6 +119,9 @@ No. There are no external network calls, no tracking, and no data leaves your si
 * Initial release: raw-database admin roster with hidden-admin detection, direct capability grant detection, December 2026 IOC scan (mu-plugin pattern, fake "WP Object Cache Extension" plugin, 8 vulnerable ExtendThemes plugins), registration/option risk audit, hidden active-plugin detection, drop-in and application-password audits, multisite super-admin listing, new-admin email alerts with event log, and the Users → Admin Audit page.
 
 == Upgrade Notice ==
+
+= 1.2.3 =
+Raised minimums to WordPress 6.5 and PHP 8.0 — PHP 7.4 has had no security updates since November 2022, and a security plugin should not bless an unmaintained platform. No detection behaviour changes.
 
 = 1.2.2 =
 WordPress.org review fixes only: the separate roster connection is now a dedicated wpdb instance, the standalone verifier moved to GitHub, and translation/header issues were corrected. No detection behaviour changes.

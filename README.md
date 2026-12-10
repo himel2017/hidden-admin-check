@@ -219,8 +219,8 @@ folder and the audit page shows its local path.)
 
 ## Requirements
 
-- WordPress 5.8+
-- PHP 7.4+
+- WordPress 6.5+
+- PHP 8.0+ (8.3 or newer recommended — PHP 7.4 has received no security updates since November 2022, and this plugin will not pretend an unmaintained PHP is a safe place to run a security tool)
 - The separate-connection roster opens a second database connection with
   the wp-config.php credentials; if that fails, the plugin falls back
   to `$wpdb` and says so on the audit page.

@@ -3,9 +3,9 @@
  * Plugin Name:       Hidden Admin Check
  * Plugin URI:        https://github.com/himel2017/hidden-admin-check
  * Description:       Detects hidden administrator accounts, rogue must-use plugins and other signs of the December 2026 ExtendThemes notification-feed compromise. Audit and alerting only — it never deletes users or files automatically.
- * Version:           1.2.2
- * Requires at least: 5.8
- * Requires PHP:      7.4
+ * Version:           1.2.3
+ * Requires at least: 6.5
+ * Requires PHP:      8.0
  * Author:            Md Rashedul Islam Siraji
  * Author URI:        https://profiles.wordpress.org/siraji2017/
  * License:           GPL-2.0-or-later
@@ -24,7 +24,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'HAD_VERSION', '1.2.2' );
+define( 'HAD_VERSION', '1.2.3' );
 define( 'HAD_PLUGIN_FILE', __FILE__ );
 
 /**
